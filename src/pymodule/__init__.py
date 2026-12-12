@@ -218,6 +218,22 @@ from .imdatabasepointcollecter import IMDatabasePointCollecter
 from .openmmimdynamics import OpenMMIMDynamics
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
+# >>> msi-library
+from .imclasslibrary import MSIClassLibrary
+from .imclassassignment import assign_classes as assign_msi_classes
+from .imlibraryworkflow import compare_descriptions, database_frames
+from .imlibraryworkflow import describe_driver as describe_msi_library
+from .imlibrarywiring import use_msi_library, msi_library_settings
+from .imlibrarywiring import msi_library_wiring
+from .imlibrarywiring import msi_library_status
+from .imlibraryworkflow import library_summary as msi_library_summary
+from .imlibraryworkflow import read_library_record as read_msi_library_record
+from .imlibraryworkflow import driver_report as msi_library_driver_report
+from .imseedsymmetry import use_symmetric_seed
+from .imseedsymmetry import status as symmetric_seed_status
+from .imseedsymmetry import use_symmetric_database, use_symmetric_interpolation
+from .imseedsymmetry import symmetric_interpolation_settings
+# <<< msi-library
 from .mofbuilder.core.builder import MetalOrganicFrameworkBuilder as MofBuilder
 from .imtrustradiusoptimizer import IMTrustRadiusOptimizer
 from .conformergenerator import ConformerGenerator

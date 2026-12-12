@@ -2800,9 +2800,12 @@ class IMDatabasePointCollecter:
                         if mid_bond not in self.impes_drivers[state_to_optim].symmetry_information[5]:
                             continue
 
-                        touches_fault = bool(selected_atoms.intersection(dih))
-                        if touches_fault and dih not in main_constraint_list:
+                        # >>> msi-library (2026-11-30, the user's request): every dihedral about a rotatable
+                        # bond is a candidate constraint, also where it does not touch the selected coordinates;
+                        # the dependency check below (_select_independent_constraints) keeps the independent ones
+                        if dih not in main_constraint_list:
                             constraints.append(dih)
+                        # <<< msi-library
 
                     # ring_pucker_constraints: also freeze the pucker torsions of every flexible ring
                     # the selection touches, so the optimisation keeps the ring pucker of this structure

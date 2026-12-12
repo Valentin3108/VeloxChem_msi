@@ -44,10 +44,16 @@ try:
 except ImportError:
     pass
 
+try:
+    from tblite.interface import Calculator as TbliteCalculator
+except ImportError:
+    pass
+
 
 class XtbDriver:
     """
-    Implements XTB driver.
+    Implements XTB driver. Uses xtb-python if available, otherwise
+    tblite-python.
 
     :param comm:
         The MPI communicator.
@@ -89,7 +95,16 @@ class XtbDriver:
         Returns if XTB driver is available.
         """
 
-        return ('xtb' in sys.modules)
+        return ('xtb' in sys.modules or 'tblite.interface' in sys.modules)
+
+    @staticmethod
+    def use_tblite():
+        """
+        Returns if tblite-python is used as XTB backend (xtb-python takes
+        precedence if both are available).
+        """
+
+        return ('xtb' not in sys.modules and 'tblite.interface' in sys.modules)
 
     def set_method(self, xtb_method):
         """
@@ -115,6 +130,8 @@ class XtbDriver:
         """
 
         if self.rank == mpi_master() and self._xtb_res is not None:
+            if self.use_tblite():
+                return float(self._xtb_res.get('energy'))
             return self._xtb_res.get_energy()
         else:
             return None
@@ -125,6 +142,8 @@ class XtbDriver:
         """
 
         if self.rank == mpi_master() and self._xtb_res is not None:
+            if self.use_tblite():
+                return self._xtb_res.get('gradient')
             return self._xtb_res.get_gradient()
         else:
             return None
@@ -135,6 +154,8 @@ class XtbDriver:
         """
 
         if self.rank == mpi_master() and self._xtb_res is not None:
+            if self.use_tblite():
+                return self._xtb_res.get('dipole')
             return self._xtb_res.get_dipole()
         else:
             return None
@@ -151,22 +172,39 @@ class XtbDriver:
         """
 
         # sanity check
-        errmsg = 'XtbDriver: xtb-python is not available. '
-        errmsg += 'Please install xtb-python.'
+        errmsg = 'XtbDriver: xtb-python or tblite-python is not available. '
+        errmsg += 'Please install xtb-python or tblite-python.'
         assert_msg_critical(self.is_available(), errmsg)
 
         identifiers = np.array(molecule.get_identifiers())
         coords_in_au = molecule.get_coordinates_in_bohr()
 
-        self._xtb_calc = XtbCalculator(
-            xtb_get_method(self.xtb_method.upper() + '-xTB'), identifiers,
-            coords_in_au)
+        charge = molecule.get_charge()
+        # number of unpaired electrons
+        uhf = molecule.get_multiplicity() - 1
+
+        if self.use_tblite():
+            self._xtb_calc = TbliteCalculator(self.xtb_method.upper() + '-xTB',
+                                              identifiers,
+                                              coords_in_au,
+                                              charge=charge,
+                                              uhf=uhf)
+        else:
+            self._xtb_calc = XtbCalculator(
+                xtb_get_method(self.xtb_method.upper() + '-xTB'),
+                identifiers,
+                coords_in_au,
+                charge=charge,
+                uhf=uhf)
 
         if self.rank == mpi_master():
 
             # set verbosity
 
-            if self.ostream.is_muted:
+            if self.use_tblite():
+                self._xtb_calc.set('verbosity',
+                                   0 if self.ostream.is_muted else 1)
+            elif self.ostream.is_muted:
                 self._xtb_calc.set_verbosity('muted')
             else:
                 self._xtb_calc.set_verbosity('full')
@@ -179,13 +217,22 @@ class XtbDriver:
 
             # process results
 
-            energy = self._xtb_res.get_energy()
-            gradient = self._xtb_res.get_gradient()
-            dipole = self._xtb_res.get_dipole()
-            partial_charges = self._xtb_res.get_charges()
-            bond_orders = self._xtb_res.get_bond_orders()
-            orbital_energies = self._xtb_res.get_orbital_eigenvalues()
-            orbital_occupations = self._xtb_res.get_orbital_occupations()
+            if self.use_tblite():
+                energy = float(self._xtb_res.get('energy'))
+                gradient = self._xtb_res.get('gradient')
+                dipole = self._xtb_res.get('dipole')
+                partial_charges = self._xtb_res.get('charges')
+                bond_orders = self._xtb_res.get('bond-orders')
+                orbital_energies = self._xtb_res.get('orbital-energies')
+                orbital_occupations = self._xtb_res.get('orbital-occupations')
+            else:
+                energy = self._xtb_res.get_energy()
+                gradient = self._xtb_res.get_gradient()
+                dipole = self._xtb_res.get_dipole()
+                partial_charges = self._xtb_res.get_charges()
+                bond_orders = self._xtb_res.get_bond_orders()
+                orbital_energies = self._xtb_res.get_orbital_eigenvalues()
+                orbital_occupations = self._xtb_res.get_orbital_occupations()
 
             grad2 = np.sum(gradient**2, axis=1)
             rms_grad = np.sqrt(np.mean(grad2))
