@@ -49,6 +49,7 @@ from .solvationbuilder import SolvationBuilder
 
 from .interpolationdatapoint import InterpolationDatapoint
 from .interpolationdriver import InterpolationDriver
+from .imbaseline import NO_BASELINE, check_database_baseline
 
 from .errorhandler import assert_msg_critical
 
@@ -89,6 +90,9 @@ class OpenMMIMDynamics:
         - cutoff: the nonbonded cutoff in nm (periodic systems).
         - linking_atom_distance: the C-H distance of linking atoms in
           angstrom (QM/MM partition inside the molecule).
+        - baseline: the MSIBaseline of the database (imbaseline.py; default
+          NoBaseline, the direct MSI); a database of another baseline is
+          refused.
 
     Set by create_system_from_molecule and run_immm
         - molecule, labels: the molecule and its atom labels.
@@ -173,6 +177,8 @@ class OpenMMIMDynamics:
         # QM Region parameters
         self.im_drivers = {}
         self.use_symmetry = True
+        # the baseline of the database (NoBaseline: the direct MSI)
+        self.baseline = NO_BASELINE
         self.symmetry_information = None
         self.excitation_pulse = (-1, 0)
         self.current_state = None
@@ -478,6 +484,10 @@ class OpenMMIMDynamics:
             else:
                 mw_inv_sqrt_masses = None
             driver_object.impes_coordinate.inv_sqrt_masses = mw_inv_sqrt_masses
+            # the data of the database must belong to the baseline
+            check_database_baseline(self.interpolation_settings[root]['imforcefield_file'],
+                                    self.baseline, 'OpenMMIMDynamics')
+            driver_object.baseline = self.baseline
             if root == 0:
                 driver_object.symmetry_information = self.symmetry_information['gs']
             else:

@@ -63,6 +63,8 @@ from .xtbhessiandriver import XtbHessianDriver
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
 from .imrowdescription import RowDescription
+from .impermutations import relabelled
+from .imbaseline import MSIBaseline, NO_BASELINE
 from .superimpose import svd_superimpose
 from .imtrustradiusoptimizer import (IMTrustRadiusOptimizer, IMTrustRadiusPairTerms,
                                      IMTrustRadiusCachedOptimizer)
@@ -150,6 +152,11 @@ class IMDatabasePointCollecter:
         - sampling_drivers, sampling_settings: optional xTB pre-screen of the
           QM checks against a mirror database; only the sampling_settings
           keys 'enabled' and 'e_thrsh_kcal_per_atom' are read; default off.
+        - baseline: the MSIBaseline of the database (imbaseline.py; default
+          NoBaseline, the direct MSI). The run's interpolation drivers get
+          it; a new datapoint stores baseline.remove_from of its QM data. The
+          xTB mirror drivers keep NoBaseline. A baseline without
+          supports_radius_fit is refused with the confidence-radius fit.
         - metadynamics: optional well-tempered metadynamics, {'enabled',
           'variables', 'bias_factor' (> 1), 'hill_height_kjmol',
           'hill_frequency' (steps), 'save_frequency', 'bias_dir',
@@ -179,6 +186,9 @@ class IMDatabasePointCollecter:
           interatomic-distance lower bound of the RMSD does not exclude them.
           The decisions and the candidate cache are those of the full scan.
           Default False.
+        - gate_distance_thrsh: radius of the proximity gate of update_forces
+          (aligned RMS distance per atom, angstrom): a structure within it of a
+          QM-checked structure or of a datapoint gets no QM check. Default 0.05.
         - trust_radius_fit_cache: if True, determine_trust_radius_gradient
           evaluates the interpolation once per reference and fit and fits
           the radii in closed form (IMTrustRadiusPairTerms). The groups are
@@ -360,6 +370,9 @@ class IMDatabasePointCollecter:
         self.sampling_settings = None
         self.sampling_driver = None
         self.sampling_impes_drivers = None
+
+        # the baseline of the interpolation (NoBaseline: the direct MSI)
+        self.baseline = NO_BASELINE
         self.sampling_interpolation_settings = None
 
         self.start_velocities = None
@@ -386,6 +399,8 @@ class IMDatabasePointCollecter:
         # same results; see the class docstring)
         self.gate_distance_prefilter = False
         self.trust_radius_fit_cache = False
+        # radius of the proximity gate (aligned RMS per atom, angstrom)
+        self.gate_distance_thrsh = 0.05
 
         # Default value for the C-H linker distance
         self.linking_atom_distance = 1.0705
@@ -925,6 +940,8 @@ class IMDatabasePointCollecter:
             self.sampling_driver = dynamics_settings.get('sampling_drivers', None)
             self.sampling_settings = sampling_settings
 
+        self.baseline = dynamics_settings.get('baseline', NO_BASELINE)
+
     def _build_run_qmmm_runtime_cache(self):
         """
         Builds cached constants used during the QM/MM integration loop.
@@ -1106,6 +1123,7 @@ class IMDatabasePointCollecter:
         self.sampling_qm_data_point_dict = {root: [] for root in self.roots_to_follow}
 
         for root in self.roots_to_follow:
+            # the xTB mirror interpolates xTB itself: NoBaseline (default)
             drv = InterpolationDriver(self.root_z_matrix[root], ostream=self.ostream)
             drv.update_settings(self.sampling_interpolation_settings[root])
             drv.symmetry_information = self.impes_drivers[root].symmetry_information
@@ -1197,6 +1215,15 @@ class IMDatabasePointCollecter:
             not opt_radius[0] or opt_radius[1] == 'multi_grad',
             'IMDatabasePointCollecter: confidence radius optimization mode '
             f"'{opt_radius[1]}' is not implemented; use 'multi_grad'.")
+
+        assert_msg_critical(
+            isinstance(self.baseline, MSIBaseline),
+            'IMDatabasePointCollecter: baseline must be an MSIBaseline '
+            f'(got {type(self.baseline).__name__}).')
+        assert_msg_critical(
+            self.baseline.supports_radius_fit or not opt_radius[0],
+            f'IMDatabasePointCollecter: the baseline {self.baseline.label} does not support '
+            'the confidence-radius fit; set use_opt_confidence_radius[0] = False.')
 
         assert_msg_critical(
             isinstance(self.non_core_symmetry_groups, dict) and
@@ -1406,6 +1433,7 @@ class IMDatabasePointCollecter:
 
             driver_object.impes_coordinate.inv_sqrt_masses = self.inv_sqrt_masses
             driver_object.symmetry_information = self.non_core_symmetry_groups['gs']
+            driver_object.baseline = self.baseline
 
             self.impes_drivers[root] = driver_object
             self._reload_interpolation_root_from_hdf5(root, self.inv_sqrt_masses)
@@ -2406,7 +2434,7 @@ class IMDatabasePointCollecter:
 
             if mean_bond_rmsd > 0.02 or mean_angle_rmsd > 0.1 or mean_dihedral_rmsd > 1.5:
                 K = 5  # Number of closest previous matches to cache
-                threshold = 5e-2  # RMS distance per atom in angstrom
+                threshold = self.gate_distance_thrsh  # RMS distance per atom in angstrom
                 new_coords = new_molecule.get_coordinates_in_bohr()
                 n_atoms = len(new_molecule.get_labels())
                 molecule_list = self.allowed_molecules[self.current_state]['molecules']
@@ -2447,7 +2475,7 @@ class IMDatabasePointCollecter:
                 if not scanned:
                     for i, qm_data_point in enumerate(self.qm_data_point_dict[self.current_state], start=1):
                         length_vectors = (self.impes_drivers[self.current_state].impes_coordinate.cartesian_distance_vector(qm_data_point))
-                        if (np.linalg.norm(length_vectors) / np.sqrt(len(self.molecule.get_labels()))) * bohr_in_angstrom() <= 5e-2:
+                        if (np.linalg.norm(length_vectors) / np.sqrt(len(self.molecule.get_labels()))) * bohr_in_angstrom() <= self.gate_distance_thrsh:
                             self.add_a_point = False
                             break
                         if i == len(self.qm_data_point_dict[self.current_state]):
@@ -3374,6 +3402,10 @@ class IMDatabasePointCollecter:
             gradients = self._compute_gradient(drivers[1], molecule, basis, scf_results, rsp_results)
             hessians = self._compute_hessian(drivers[2], molecule, basis)
 
+            # the datapoint stores interpolation-space data (NoBaseline: the QM data)
+            energies, gradients, hessians = self.baseline.remove_from(
+                molecule, energies, gradients, hessians)
+
             inv_sqrt_masses = None
             if self.use_mass_weight:
                 masses = molecule.get_masses().copy()
@@ -3430,7 +3462,9 @@ class IMDatabasePointCollecter:
             )
 
             self.ostream.print_blank()
-            self.ostream.print_header(f"Database expansion: Added point {new_label} to the database of root {root} with energy {energies[0]} Hartree.")
+            energy_kind = ('energy' if self.baseline.label is None else
+                           f'energy QM - {self.baseline.label}')
+            self.ostream.print_header(f"Database expansion: Added point {new_label} to the database of root {root} with {energy_kind} {energies[0]} Hartree.")
             self.ostream.flush()
 
             if self.sampling_enabled:
@@ -3800,7 +3834,7 @@ class IMDatabasePointCollecter:
             drv.tc_imp_dihedral_sigma_degrees, drv.tc_imp_improper_sigma_degrees, drv.tc_imp_min_sigma,
             drv.use_inverse_bond_length, drv.use_eq_bond_length,
             [int(a) for a in sym_dict[3]], [int(a) for a in sym_dict[4]], z_matrix,
-            drv.permutation_symmetry,
+            drv.permutation_symmetry, bool(drv.mirror_symmetry),
         ))
 
     @staticmethod
@@ -3850,9 +3884,10 @@ class IMDatabasePointCollecter:
         clones = drv.qm_data_points
         key = self._trust_radius_driver_key(drv, sym_dict, z_matrix)
 
-        # the copies of every datapoint (permutation_symmetry; [None] without),
-        # in the order of InterpolationDriver.shepard_interpolation; the
-        # driver takes the atom labels from its molecule
+        # the copies of every datapoint (permutation_symmetry and
+        # mirror_symmetry; [None] without), in the order of
+        # InterpolationDriver.shepard_interpolation; the driver takes the
+        # atom labels from its molecule
         drv.molecule = molecules[0]
         permutations = drv._get_permutations()
         n_perm = len(permutations)
@@ -3879,7 +3914,7 @@ class IMDatabasePointCollecter:
                 continue
             coordinates = mol.get_coordinates_in_bohr()
             for g, perm in enumerate(permutations):
-                drv.define_impes_coordinate(coordinates if perm is None else coordinates[perm])
+                drv.define_impes_coordinate(relabelled(coordinates, perm))
                 for j in range(first_new, n_dp):
                     drv._check_datapoint_z_matrix(clones[j])
                     distance, _, denominator, _, _, _, _, _ = drv.cartesian_distance(clones[j], store_alpha_gradients=False)

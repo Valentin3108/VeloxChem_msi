@@ -56,6 +56,8 @@ from .lreigensolver import LinearResponseEigenSolver
 from .molecularbasis import MolecularBasis
 from .interpolationdriver import InterpolationDriver
 from .interpolationdatapoint import InterpolationDatapoint
+from .impermutations import mirror_relabelling
+from .imbaseline import NO_BASELINE, check_database_baseline
 from .imdatabasepointcollecter import IMDatabasePointCollecter
 from .mmforcefieldgenerator import MMForceFieldGenerator
 from .conformergenerator import ConformerGenerator
@@ -98,6 +100,11 @@ class IMForceFieldGenerator:
         - drivers: {'gs': (energy, gradient, Hessian driver), 'es': None}.
         - sampling_driver: {'gs': the xTB triple of the sampling pre-screen}
           (the ground-state triple itself for XtbDriver).
+        - baseline: an MSIBaseline (imbaseline.py). Default NoBaseline, the
+          direct MSI. Delta MSI: baseline = DeltaBaseline(XtbDriver)
+          (imdeltabaseline.py); an existing database of another baseline is
+          refused before any QM, and so are the seed stage and the
+          confidence-radius fit if the baseline does not support them.
         - gs_basis_set_label: Basis set of the ground state. Default:
           'def2-svp' (ignored by xTB).
         - es_basis_set_label: Basis set of excited states (not used).
@@ -125,18 +132,20 @@ class IMForceFieldGenerator:
         - tc_weight_mode: 'multiplicative' (default) or 'additive_rhee'.
         - use_mass_weight: Mass-weighted Cartesian gradients and Hessians.
           Default: True.
-        - bond_scale, bond_rule, angle_rule, exo_sat_lever, rotor_form,
-          c5_window_deg: Row description of the Taylor models, independent
-          switches (InterpolationDriver, imrowdescription.RowDescription).
-          bond_scale: weight factor c of every bond row, alone the inverse
-          bond coordinate scaled by c (q = c/r); bond_rule: shape
-          (r0/2)(1 - r0^2/r^2) for heavy-atom bonds and weight 2 for ring
-          bonds; angle_rule: cosine shape for angles with an H end outside
-          rings; exo_sat_lever: weight 1/4 on the exocyclic dihedrals of
-          saturated rings; rotor_form: 'none', 'b1' (m-fold collective
-          torsion of every rotatable bond) or 'c5' (b1, continuous through
-          180 degrees, window from c5_window_deg). Defaults 1.0, False,
-          False, False, 'none', 150.0: VeloxChem's own model. Other values
+        - bond_scale, bond_rule, angle_rule, exo_sat_lever, ring_sat_lever,
+          rotor_form, c5_window_deg: Row description of the Taylor models,
+          independent switches (InterpolationDriver,
+          imrowdescription.RowDescription). bond_scale: weight factor c of
+          every bond row, alone the inverse bond coordinate scaled by c
+          (q = c/r); bond_rule: shape (r0/2)(1 - r0^2/r^2) for heavy-atom
+          bonds and weight 2 for ring bonds; angle_rule: cosine shape for
+          angles with an H end outside rings; exo_sat_lever: weight 1/4 on
+          the exocyclic dihedrals of saturated rings; ring_sat_lever: weight
+          1/4 on the ring torsions of saturated rings; rotor_form: 'none',
+          'b1' (m-fold collective torsion of every rotatable bond) or 'c5'
+          (b1, continuous through 180 degrees, window from c5_window_deg).
+          Defaults 1.0, False, False, False, False, 'none', 150.0:
+          VeloxChem's own model. Other values
           need use_eq_bond_length = False. The database format does not
           change; frozen runs need the same settings.
         - permutation_symmetry: 'none' (default), 'methyl', 'ring' or 'all':
@@ -147,6 +156,18 @@ class IMForceFieldGenerator:
           With use_opt_confidence_radius the copies of a datapoint share
           its fitted radius (also with trust_radius_fit_cache).
           Frozen runs need the same setting (and
+          OpenMMIMDynamics.use_symmetry = False).
+        - mirror_symmetry: False (default) or True: every datapoint also
+          acts at its mirror image (inversion with the relabelling that
+          swaps two identical terminal neighbours, e.g. two H, of every
+          tetrahedral centre, so that their handedness is kept), with its
+          energy and the inverted gradient, without new QM
+          (InterpolationDriver). Combines with permutation_symmetry and
+          doubles the cost of an evaluation. Useful when the mirror-image
+          conformers (all torsions of opposite sign) are reached through
+          torsions. Refused before any QM for a molecule with a stereocentre
+          (its mirror image is the other enantiomer) and with
+          exclude_non_core. Frozen runs need the same setting (and
           OpenMMIMDynamics.use_symmetry = False).
         - exclude_non_core: Exclude H atoms (and non-core atoms) from the
           weight distance. Default: False.
@@ -261,6 +282,9 @@ class IMForceFieldGenerator:
           sqrt(sum_{a<b} (d_ab - d'_ab)^2) / N of its RMSD (interatomic
           distances d) does not exclude it. Same decisions as the full scan.
           Default: False.
+        - gate_distance_thrsh: Radius of the proximity gate of the dynamics
+          (aligned RMS distance per atom, angstrom): no QM check within it of a
+          QM-checked structure or of a datapoint. Default: 0.05.
         - trust_radius_fit_cache: Exact speed-up of the confidence-radius fit:
           one interpolation per reference and fit instead of one per
           reference and objective evaluation, the grouping weights from a
@@ -332,6 +356,7 @@ class IMForceFieldGenerator:
         'sampling_structures': 'The seed structures come from the conformer generator (add_conformal_structures).',
         'datafile': 'The database files are given to set_up_the_system (imforcefieldfiles).',
         'density_of_datapoints': 'The number of datapoints per root is states_data_point_density.',
+        'delta_baseline': 'Use baseline = DeltaBaseline(XtbDriver) (imdeltabaseline.py).',
     }
 
     # keys of sampling_settings read by the xTB pre-screening of the collector
@@ -459,10 +484,13 @@ class IMForceFieldGenerator:
         self.bond_rule = False # True or chose self.bond_scaling=100 is also possible
         self.angle_rule = False
         self.exo_sat_lever = False
+        self.ring_sat_lever = False
         self.rotor_form = 'none'
         self.c5_window_deg = 150.0
         # permutation-symmetric interpolation (InterpolationDriver)
         self.permutation_symmetry = 'none'
+        # mirror images of the datapoints (InterpolationDriver)
+        self.mirror_symmetry = False
         self.consider_locality = False
 
         self.eq_bond_length = None
@@ -499,6 +527,9 @@ class IMForceFieldGenerator:
 
         self.sampling_imforcefieldfiles = None
         self.sampling_states_interpolation_settings = {root: None for root in roots_to_follow}
+
+        # the baseline of the interpolation (NoBaseline: the direct MSI), see the class docstring
+        self.baseline = NO_BASELINE
         # well-tempered metadynamics of the construction dynamics (layout in the class docstring)
         self.metadynamics_settings = None
 
@@ -531,6 +562,8 @@ class IMForceFieldGenerator:
         # exact speed-ups of the proximity gate and of the radius fit (same results)
         self.gate_distance_prefilter = False
         self.trust_radius_fit_cache = False
+        # radius of the proximity gate (aligned RMS per atom, angstrom)
+        self.gate_distance_thrsh = 0.05
         # exclude H atoms and non-core atoms from the weight distance
         self.exclude_non_core = False
 
@@ -807,11 +840,12 @@ class IMForceFieldGenerator:
         assert_msg_critical(0.0 < float(self.c5_window_deg) < 180.0,
                             'IMForceFieldGenerator: c5_window_deg must lie between 0 and 180.')
         row_description = (float(self.bond_scale) != 1.0 or bool(self.bond_rule) or bool(self.angle_rule) or
-                           bool(self.exo_sat_lever) or str(self.rotor_form).lower() != 'none')
+                           bool(self.exo_sat_lever) or bool(self.ring_sat_lever) or
+                           str(self.rotor_form).lower() != 'none')
         assert_msg_critical(
             not (row_description and self.use_eq_bond_length),
-            'IMForceFieldGenerator: bond_scale, bond_rule, angle_rule, exo_sat_lever and rotor_form '
-            'need inverse or plain bond lengths; set use_eq_bond_length = False.')
+            'IMForceFieldGenerator: bond_scale, bond_rule, angle_rule, exo_sat_lever, ring_sat_lever and '
+            'rotor_form need inverse or plain bond lengths; set use_eq_bond_length = False.')
         permutation_symmetry = str(self.permutation_symmetry).lower()
         assert_msg_critical(
             permutation_symmetry in ('none', 'methyl', 'ring', 'all'),
@@ -821,6 +855,12 @@ class IMForceFieldGenerator:
             permutation_symmetry == 'none' or not self.exclude_non_core,
             'IMForceFieldGenerator: permutation_symmetry is not supported with exclude_non_core '
             '(the permuted atoms must be in the weights).')
+        assert_msg_critical(isinstance(self.mirror_symmetry, (bool, np.bool_)),
+                            'IMForceFieldGenerator: mirror_symmetry must be True or False.')
+        assert_msg_critical(
+            not (self.mirror_symmetry and self.exclude_non_core),
+            'IMForceFieldGenerator: mirror_symmetry is not supported with exclude_non_core '
+            '(the swapped atoms must be in the weights).')
 
         def filter_rotatable_bonds(rotatable_bonds, exclude_rot_bonds):
             """
@@ -1175,10 +1215,23 @@ class IMForceFieldGenerator:
                 'bond_rule': self.bond_rule,
                 'angle_rule': self.angle_rule,
                 'exo_sat_lever': self.exo_sat_lever,
+                'ring_sat_lever': self.ring_sat_lever,
                 'rotor_form': self.rotor_form,
                 'c5_window_deg': self.c5_window_deg,
                 'permutation_symmetry': self.permutation_symmetry,
+                'mirror_symmetry': bool(self.mirror_symmetry),
             }
+            if self.mirror_symmetry:
+                # a molecule without a reachable mirror image (a stereocentre) is
+                # refused here, before any QM, not at the first interpolation
+                _, unresolved = mirror_relabelling(self.roots_z_matrix[root]['bonds'], molecule.get_labels())
+                assert_msg_critical(
+                    not unresolved,
+                    'IMForceFieldGenerator: mirror_symmetry needs a relabelling that restores the '
+                    'handedness of every centre after the inversion, but no swap of two identical '
+                    f'terminal neighbours restores the atoms {[a + 1 for a in unresolved]} (1-based): '
+                    'a stereocentre (the mirror image is the other enantiomer), identical substituents '
+                    'that are not single atoms, or more than four neighbours. Set mirror_symmetry = False.')
             self.sampling_states_interpolation_settings[self.roots_to_follow[0]] = self.states_interpolation_settings[self.roots_to_follow[0]].copy()
             self.sampling_states_interpolation_settings[self.roots_to_follow[0]]['imforcefield_file'] = self.sampling_imforcefieldfiles[self.roots_to_follow[0]]
 
@@ -1439,6 +1492,7 @@ class IMForceFieldGenerator:
             'gradient_rmsd_thrsh': self.gradient_rmsd_thrsh,
             'use_opt_confidence_radius': self.use_opt_confidence_radius,
             'gate_distance_prefilter': self.gate_distance_prefilter,
+            'gate_distance_thrsh': self.gate_distance_thrsh,
             'trust_radius_fit_cache': self.trust_radius_fit_cache,
             'identify_relevant_int_coordinates': self.identify_relevant_int_coordinates,
             'ring_pucker_constraints': self.ring_pucker_constraints,
@@ -1456,6 +1510,7 @@ class IMForceFieldGenerator:
             'seed_duplicate_rmsd_thrsh': self.seed_duplicate_rmsd_thrsh,
             'seed_scan_clash_relief': self.seed_scan_clash_relief,
             'drop_improper_h_dihedrals': self.drop_improper_h_dihedrals,
+            'delta_baseline': self.baseline.label,
         }
 
         try:
@@ -1561,11 +1616,24 @@ class IMForceFieldGenerator:
                 'load_system': self.load_system, 'start_collect': self.start_collect, 'roots_to_follow': self.roots_to_follow,
                 'sampling_drivers': self.sampling_driver, 'sampling_settings': self.sampling_settings,
                 'metadynamics': self.metadynamics_settings,
+                'baseline': self.baseline,
             }
 
             molecules_to_add_info = []
 
             database_exists = Path(imforcefieldfile).exists()
+            # before any QM: the data of an existing database must belong to the
+            # baseline, and the baseline must support what this run does
+            check_database_baseline(imforcefieldfile, self.baseline, 'IMForceFieldGenerator')
+            assert_msg_critical(
+                database_exists or self.baseline.supports_seed_stage,
+                f'IMForceFieldGenerator: the baseline {self.baseline.label} has no seed stage; '
+                f'start from an existing database ({imforcefieldfile}) converted with the '
+                'convert_database of the baseline.')
+            assert_msg_critical(
+                self.baseline.supports_radius_fit or not self.use_opt_confidence_radius[0],
+                f'IMForceFieldGenerator: the baseline {self.baseline.label} does not support the '
+                'confidence-radius fit; set use_opt_confidence_radius[0] = False.')
             assert_msg_critical(
                 database_exists or not self.seed_conformer_network or self.seed_structures is not None,
                 'IMForceFieldGenerator: seed_conformer_network needs seed structures; set '
@@ -1901,6 +1969,7 @@ class IMForceFieldGenerator:
             im_database_driver.reset_to_added_point = self.reset_to_added_point
             im_database_driver.use_opt_confidence_radius = self.use_opt_confidence_radius
             im_database_driver.gate_distance_prefilter = self.gate_distance_prefilter
+            im_database_driver.gate_distance_thrsh = float(self.gate_distance_thrsh)
             im_database_driver.trust_radius_fit_cache = self.trust_radius_fit_cache
 
             im_database_driver.system_from_molecule(dynamics_molecule, self.roots_z_matrix, forcefield_generator, solvent=self.solvent, qm_atoms='all')
@@ -4318,6 +4387,7 @@ class IMForceFieldGenerator:
         impes_driver = InterpolationDriver(self.roots_z_matrix[root])
         impes_driver.update_settings(im_settings[root])
         impes_driver.impes_coordinate.inv_sqrt_masses = inv_sqrt_masses
+        impes_driver.baseline = self.baseline
         if root == 0:
             impes_driver.symmetry_information = self.symmetry_information['gs']
         else:

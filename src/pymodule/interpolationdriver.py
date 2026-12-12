@@ -42,7 +42,9 @@ from io import StringIO
 
 from .interpolationdatapoint import (InterpolationDatapoint)
 from .imrowdescription import RowDescription, ROTOR_FORMS
-from .impermutations import PERMUTATION_KINDS, feasible_permutations
+from .impermutations import (PERMUTATION_KINDS, feasible_operations, permutation_of,
+                             relabelled, unrelabelled)
+from .imbaseline import NO_BASELINE
 from .outputstream import OutputStream
 from .veloxchemlib import mpi_master, bohr_in_angstrom
 from .errorhandler import assert_msg_critical
@@ -116,10 +118,10 @@ class InterpolationDriver:
           qm_data_points is None.
         - labels: the datapoint labels to read (default: all).
         - confidence_radius: unused; the radii are stored per datapoint.
-        - bond_scale, bond_rule, angle_rule, exo_sat_lever, rotor_form,
-          c5_window_deg: the row description of the Taylor models
+        - bond_scale, bond_rule, angle_rule, exo_sat_lever, ring_sat_lever,
+          rotor_form, c5_window_deg: the row description of the Taylor models
           (imrowdescription.RowDescription), independent switches. Defaults
-          1.0, False, False, False, 'none', 150.0 give VeloxChem's own model
+          1.0, False, False, False, False, 'none', 150.0 give VeloxChem's own model
           (the row description is then not used). bond_scale = c alone is
           the inverse bond coordinate scaled by c. Any other value needs
           inverse or plain bonds; g and H of the description are computed
@@ -142,6 +144,19 @@ class InterpolationDriver:
           (calc_optim_trust_radius) and its cached form (pair_term_records)
           are supported: the copies of a datapoint share its radius, and the
           fit sums their terms (term_datapoint_indices).
+        - mirror_symmetry: False (default) or True. Adds the mirror images of
+          the datapoints: the sum also runs over every permutation combined
+          with the mirror operation M* x = -x[M], the inversion with the
+          relabelling M that swaps two identical terminal neighbours of
+          every tetrahedral centre (impermutations.mirror_relabelling), so
+          that the mirror image keeps the handedness of the centres that the
+          dynamics cannot invert. A datapoint then also acts at its mirror
+          image, with its energy and the inverted gradient. It doubles the
+          cost, also with permutation_symmetry = 'none'. Refused for a
+          molecule with a stereocentre (its mirror image is the other
+          enantiomer). Useful when the mirror-image conformers (opposite
+          torsions) are reached through torsions; requirements as for
+          permutation_symmetry (the swapped atoms in the weights).
 
     Parameters that are attributes only (set them directly)
         - tc_imp_gate_lambda (0.7), tc_imp_bond_sigma_angstrom (0.04),
@@ -155,6 +170,10 @@ class InterpolationDriver:
           before the normalisation (mathematically identical).
         - calc_optim_trust_radius: also compute dw/dR and d(grad w)/dR for
           IMTrustRadiusOptimizer.
+        - baseline: an MSIBaseline (imbaseline.py); default NoBaseline, the
+          direct MSI. compute returns baseline.add_to of the interpolation;
+          the diagnosis compares the Taylor models with baseline.remove_from
+          of the QM gradient.
 
     Input objects
         - qm_data_points: the list of InterpolationDatapoint objects, built
@@ -188,8 +207,10 @@ class InterpolationDriver:
         - term_datapoint_indices: the index in qm_data_points of every entry
           ("term") of potentials, gradients, the weight arrays and the radius
           derivatives (0, 1, ..., M-1, repeated once per permutation).
-        - term_permutations: the permutation of every term (None for the
-          identity); heaviest_terms lists the terms that carry the weight.
+        - term_permutations: the operation of every term: None for the
+          identity, a permutation (index array), or with mirror_symmetry an
+          impermutations.PermutationInversion; heaviest_terms lists the
+          terms that carry the weight.
         - sum_of_weights and raw_sum_of_weights (the same value),
           sum_of_weights_grad, effective_sum_of_weights(_grad) (after the
           rescaling), weight_rescale_factor, used_weight_rescale,
@@ -290,6 +311,7 @@ class InterpolationDriver:
         self.bond_rule = False
         self.angle_rule = False
         self.exo_sat_lever = False
+        self.ring_sat_lever = False
         self.rotor_form = 'none'
         self.c5_window_deg = 150.0
         # built by compute from the z-matrix and the atom labels
@@ -298,7 +320,12 @@ class InterpolationDriver:
         # permutation-symmetric interpolation ('none': VeloxChem's own);
         # the permutations are built by compute
         self.permutation_symmetry = 'none'
+        # mirror images of the datapoints (False: VeloxChem's own)
+        self.mirror_symmetry = False
         self.permutations = None
+
+        # the baseline of the model (NoBaseline: VeloxChem's own), see the class docstring
+        self.baseline = NO_BASELINE
 
         # General target customized schemes
         self.use_tc_weights = False
@@ -345,9 +372,11 @@ class InterpolationDriver:
                 'bond_rule': ('bool', 'shape (r0/2)(1 - r0^2/r^2) for heavy-atom bonds, weight 2 for ring bonds'),
                 'angle_rule': ('bool', 'cosine shape for angles with an H end outside rings'),
                 'exo_sat_lever': ('bool', 'weight 1/4 on the exocyclic dihedrals of saturated rings'),
+                'ring_sat_lever': ('bool', 'weight 1/4 on the ring torsions of saturated rings'),
                 'rotor_form': ('str_lower', "collective rotor term: 'none', 'b1' or 'c5'"),
                 'c5_window_deg': ('float', 'start of the C5 window in degree'),
                 'permutation_symmetry': ('str_lower', "feasible permutations of identical atoms: 'none', 'methyl', 'ring' or 'all'"),
+                'mirror_symmetry': ('bool', 'mirror images of the datapoints (inversion with the relabelling that keeps the handedness of every tetrahedral centre)'),
             }
         }
 
@@ -421,7 +450,8 @@ class InterpolationDriver:
         assert_msg_critical(
             not (self.uses_row_description() and self.use_eq_bond_length),
             'InterpolationDriver: bond_scale, bond_rule, angle_rule, '
-            'exo_sat_lever and rotor_form need inverse or plain bond lengths; '
+            'exo_sat_lever, ring_sat_lever and rotor_form need inverse or plain '
+            'bond lengths; '
             'set use_eq_bond_length to False.')
         assert_msg_critical(
             self.permutation_symmetry in PERMUTATION_KINDS,
@@ -458,7 +488,7 @@ class InterpolationDriver:
 
         return (self.bond_scale != 1.0 or bool(self.bond_rule) or
                 bool(self.angle_rule) or bool(self.exo_sat_lever) or
-                self.rotor_form != 'none')
+                bool(self.ring_sat_lever) or self.rotor_form != 'none')
 
     def _get_row_description(self):
         """
@@ -474,35 +504,51 @@ class InterpolationDriver:
             self.row_description = RowDescription(
                 self.impes_coordinate.z_matrix_dict, self.molecule.get_labels(),
                 bond_scale=self.bond_scale, bond_rule=self.bond_rule,
-                angle_rule=self.angle_rule, exo_sat_lever=self.exo_sat_lever)
+                angle_rule=self.angle_rule, exo_sat_lever=self.exo_sat_lever,
+                ring_sat_lever=self.ring_sat_lever)
         return self.row_description
 
     def _get_permutations(self):
         """
-        Returns the permutations of the Shepard sum: [None] (the current
-        geometry only) for permutation_symmetry = 'none', otherwise the
-        feasible permutations of impermutations (identity first, as None),
-        built once from the z-matrix bonds and the atom labels.
+        Returns the operations of the Shepard sum: [None] (the current
+        geometry only) for permutation_symmetry = 'none' without
+        mirror_symmetry, otherwise impermutations.feasible_operations
+        (identity first, as None): the feasible permutations and, with
+        mirror_symmetry, their products with the mirror operation
+        (PermutationInversion). Built once from the z-matrix bonds and the
+        atom labels.
         """
 
-        if self.permutation_symmetry == 'none':
+        if self.permutation_symmetry == 'none' and not self.mirror_symmetry:
             return [None]
         if self.permutations is None:
-            perms = feasible_permutations(self.impes_coordinate.z_matrix_dict['bonds'],
-                                          self.molecule.get_labels(),
-                                          self.permutation_symmetry)
-            moved = sorted({int(a) for perm in perms for a in np.flatnonzero(perm != np.arange(perm.size))})
+            labels = self.molecule.get_labels()
+            operations = feasible_operations(self.impes_coordinate.z_matrix_dict['bonds'], labels,
+                                             self.permutation_symmetry, bool(self.mirror_symmetry))
+            n_perms = len(operations) // 2 if self.mirror_symmetry else len(operations)
+            moved = sorted({int(a) for op in operations
+                            for a in np.flatnonzero(permutation_of(op) != np.arange(len(labels)))})
             excluded = set(int(a) for a in self.symmetry_information[4])
             assert_msg_critical(
                 not (excluded & set(moved)),
-                'InterpolationDriver: permutation_symmetry needs the permuted atoms '
-                f'{[a + 1 for a in moved]} (1-based) in the weights, but symmetry_information[4] '
-                'excludes some of them. Set use_symmetry = False (OpenMMIMDynamics) or '
-                'exclude_non_core = False (IMForceFieldGenerator).')
-            self.permutations = [None] + perms[1:]
-            self.ostream.print_info(
-                f'Permutation symmetry ({self.permutation_symmetry}): {len(perms)} permutations '
-                f'of the atoms {[a + 1 for a in moved]} (1-based).')
+                'InterpolationDriver: permutation_symmetry and mirror_symmetry need the '
+                f'relabelled atoms {[a + 1 for a in moved]} (1-based) in the weights, but '
+                'symmetry_information[4] excludes some of them. Set use_symmetry = False '
+                '(OpenMMIMDynamics) or exclude_non_core = False (IMForceFieldGenerator).')
+            self.permutations = [None] + operations[1:]
+            if self.permutation_symmetry != 'none':
+                moved_p = sorted({int(a) for op in operations[:n_perms]
+                                  for a in np.flatnonzero(op != np.arange(len(labels)))})
+                self.ostream.print_info(
+                    f'Permutation symmetry ({self.permutation_symmetry}): {n_perms} permutations '
+                    f'of the atoms {[a + 1 for a in moved_p]} (1-based).')
+            if self.mirror_symmetry:
+                mirror = permutation_of(operations[n_perms])
+                swaps = [(int(a) + 1, int(mirror[a]) + 1) for a in range(len(labels)) if mirror[a] > a]
+                self.ostream.print_info(
+                    f'Mirror symmetry: {len(operations)} operations, the {n_perms} permutations '
+                    'and their mirror images (inversion with the swaps '
+                    f'{swaps if swaps else "none"}, 1-based).')
             self.ostream.flush()
         return self.permutations
 
@@ -675,6 +721,10 @@ class InterpolationDriver:
             errtxt += self.interpolation_type
             raise ValueError(errtxt)
 
+        # the model is baseline + interpolation (NoBaseline: the interpolation, unchanged)
+        self.impes_coordinate.energy, self.impes_coordinate.gradient = self.baseline.add_to(
+            molecule, self.impes_coordinate.energy, self.impes_coordinate.gradient)
+
     def shepard_interpolation(self):
         """
         Performs the Shepard interpolation over qm_data_points at the
@@ -717,16 +767,18 @@ class InterpolationDriver:
             sqrt_masses = 1.0 / np.asarray(inv_sqrt_masses, dtype=np.float64)
 
         # The Shepard sum runs over the permutations of permutation_symmetry
+        # and, with mirror_symmetry, their products with the mirror operation
         # ([None]: the current geometry only, VeloxChem's own interpolation).
-        # For a permutation P the geometry is relabelled to P x; every
-        # datapoint then contributes w_i(P x) T_i(P x).
+        # For an operation O the geometry is relabelled to O x (x[perm], or
+        # -x[perm] for a PermutationInversion); every datapoint then
+        # contributes w_i(O x) T_i(O x).
         coordinates = self.impes_coordinate.cartesian_coordinates.copy()
         permutations = self._get_permutations()
 
         for perm in permutations:
 
             if perm is not None:
-                self.define_impes_coordinate(coordinates[perm])
+                self.define_impes_coordinate(relabelled(coordinates, perm))
                 # the QM-check diagnostics stay those of the identity
                 n_diagnostics = len(self.bond_rmsd)
                 # the radius derivatives that this pass appends (radius fit)
@@ -791,9 +843,9 @@ class InterpolationDriver:
                     gradient = sqrt_masses * gradient_mw.reshape(-1)
                     gradient = gradient.reshape(gradient_mw.shape)
                 if perm is not None:
-                    # gradients at P x belong to the relabelled atoms; map them
+                    # gradients at O x belong to the relabelled atoms; map them
                     # back: d/dx f(x[perm]) has the entries of (grad f)(x[perm])
-                    # at the rows perm
+                    # at the rows perm (negated for -x[perm])
                     gradient = self._unpermuted(gradient, perm)
                     weight_grad_cart = self._unpermuted(weight_grad_cart, perm)
                 gradients.append(gradient)
@@ -926,13 +978,12 @@ class InterpolationDriver:
     @staticmethod
     def _unpermuted(array, perm):
         """
-        Maps a per-atom array (natoms, 3) of the relabelled geometry x[perm]
-        back to the atoms of x.
+        Maps a per-atom derivative array (natoms, 3) of the relabelled
+        geometry (x[perm], or -x[perm] for a PermutationInversion, which
+        negates it) back to the atoms of x.
         """
 
-        out = np.empty_like(array)
-        out[perm] = array
-        return out
+        return unrelabelled(array, perm)
 
     def _unpermuted_in_weights(self, array, perm):
         """
@@ -942,7 +993,7 @@ class InterpolationDriver:
         the other atoms (_get_permutations).
         """
 
-        natoms = perm.size
+        natoms = permutation_of(perm).size
         weight_atoms = np.delete(np.arange(natoms), self.symmetry_information[4])
         full = np.zeros((natoms, 3))
         full[weight_atoms] = np.reshape(array, (-1, 3))
@@ -2212,8 +2263,9 @@ class InterpolationDriver:
         Returns the terms of the last compute that carry the given fraction
         of the normalised weight, heaviest first, as (datapoint index,
         weight, permutation) tuples: one term per datapoint, or with
-        permutation_symmetry one per copy of a datapoint (permutation None
-        for the identity). These are the entries that
+        permutation_symmetry or mirror_symmetry one per copy of a datapoint
+        (permutation None for the identity, a PermutationInversion for a
+        mirror image). These are the entries that
         determine_important_internal_coordinates diagnoses.
 
         :param fraction:
@@ -2303,8 +2355,9 @@ class InterpolationDriver:
             (InterpolationDatapoint, weight, permutation) triples, normally
             the terms that carry most of the interpolation weight
             (heaviest_terms). An entry with a permutation is the copy of the
-            datapoint that the interpolation evaluates at x[permutation]; it
-            is diagnosed there, see the per-datapoint pass.
+            datapoint that the interpolation evaluates at x[permutation] (at
+            -x[perm] for a PermutationInversion, a mirror image); it is
+            diagnosed there, see the per-datapoint pass.
 
         :return:
             A 4-tuple (primary_constraint, candidate_constraints,
@@ -2359,6 +2412,10 @@ class InterpolationDriver:
             if abs(current_angle) < 2.0 or abs(current_angle) > 178.0:
                 constraints_to_exclude.append(tuple(int(x) for x in element))
 
+        # The Taylor models describe the interpolation space: convert the QM
+        # gradient (NoBaseline: unchanged).
+        _, qm_gradient, _ = self.baseline.remove_from(molecule, None, qm_gradient)
+
         # The QM gradient is projected with impes_coordinate.b_matrix, which
         # is mass-weighted exactly when inv_sqrt_masses is set; transform the
         # gradient into the same metric (with the same factors).
@@ -2384,13 +2441,16 @@ class InterpolationDriver:
         # with the relabelled QM gradient, and its scores are mapped back to
         # the rows of x. Diagnosed at x, the datapoint would be compared
         # across the permutation (e.g. a methyl turned by 120 deg) and the
-        # selection would blame coordinates that the model gets right.
+        # selection would blame coordinates that the model gets right. A
+        # mirror image (PermutationInversion, mirror_symmetry) is diagnosed
+        # at -x[perm] with the gradient -g[perm]; its rows map back through
+        # perm as well (the inversion changes only the signs of torsions).
         coordinates = self.impes_coordinate.cartesian_coordinates.copy()
 
         for entry in datapoints:
             datapoint, total_weight_contribution = entry[0], entry[1]
             perm = entry[2] if len(entry) > 2 else None
-            rows = None if perm is None else self._permuted_rows(perm, coords_flat, kinds_flat)
+            rows = None if perm is None else self._permuted_rows(permutation_of(perm), coords_flat, kinds_flat)
             if perm is not None and rows is None:
                 self.ostream.print_warning(
                     'determine_important_internal_coordinates: the z-matrix does not hold '
@@ -2400,10 +2460,10 @@ class InterpolationDriver:
                 perm = None
             q_now, g_qm_now = q_current, pred_qm_G_int
             if perm is not None:
-                self.define_impes_coordinate(coordinates[perm])
+                self.define_impes_coordinate(relabelled(coordinates, perm))
                 q_now = np.asarray(self.impes_coordinate.internal_coordinates_values, dtype=float)
                 g_qm_now = self.transform_gradient_to_internal_coordinates(
-                    molecule, qm_gradient_mw.reshape(-1, 3)[perm], self.impes_coordinate.b_matrix)
+                    molecule, relabelled(qm_gradient_mw.reshape(-1, 3), perm), self.impes_coordinate.b_matrix)
 
             q_dp = np.asarray(datapoint.internal_coordinates_values, dtype=float)
 
