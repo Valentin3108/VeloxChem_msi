@@ -1166,5 +1166,5 @@ class TestS5eDescribe:
         names = [n for n in inspect.signature(use_msi_library).parameters
                  if n not in ('target', 'library')]
         doc = MSIClassLibrary.attach.__doc__
-        assert len(names) == 8
+        assert len(names) == 11
         assert all(name in doc for name in names)

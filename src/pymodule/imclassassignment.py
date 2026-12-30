@@ -95,6 +95,20 @@ molecule, made without QM and without a library.
                      of ROTOR_KINDS and not of to_dict (the sha256 of an
                      assignment does not change): the entries follow from
                      the rows and rotor groups, which to_dict holds.
+                     The rotation-shift kind rotation_shift
+                     (rotation_entries; not part of ROTOR_KINDS and to_dict
+                     either): every bond and angle row next to a rotor bond,
+                     in four roles: axis (the rotor bond), bond (another bond
+                     of an end atom), angle (an angle at an end atom that
+                     holds the rotor bond), opposite (the angle at an end
+                     atom between its two substituents);
+                     rotation_shift:<role>:<bond class of the rotor>|<row
+                     class>, with the row feature side (+1, -1 or 0).
+                     The methyl kind methyl_shift (methyl_entries; not part
+                     of them either): every bond and angle row at a rotating
+                     CH3 group and its neighbour X, in the seven roles
+                     METHYL_ROLES; methyl_shift:<role>:<angle class C-X-Y>,
+                     one entry per row and type of the atoms Y on X.
     identity         the member identity of the rule ordered_graph_stereo:
                      the sha256 of the element of every atom in atom order
                      and the z-matrix bonds, the stereo SMILES (RDKit: bond
@@ -126,6 +140,16 @@ ROTOR_KINDS = ('two_rotor', 'rotor_angle', 'rotor_bond')
 # assignment stay as they were
 JUNCTION_KINDS = ('rotor_shift',)
 SHIFT_ROW_FEATURES = ('hd_lo_b',)
+# the rotation-shift kind and the roles of its rows (also not in to_dict)
+ROTATION_KINDS = ('rotation_shift',)
+ROTATION_ROLES = ('axis', 'bond', 'angle', 'opposite')
+# the same for CH3 groups. Roles by the atoms of the row: C the methyl
+# carbon, H its hydrogens, X its neighbour, Y the other neighbours of X
+METHYL_KINDS = ('methyl_shift',)
+METHYL_ROLES = ('CH', 'XCH', 'HCH', 'CX', 'XY', 'CXY', 'YXY')
+METHYL_STEP_DEG = 60.0
+# a heavy atom Z with |torsion C-X-Y-Z| below this stands cis to the CH3 group
+METHYL_CIS_DEG = 40.0
 TWO_ROTOR_MODES = ('off', 'sin', 'cos')
 BOHR_IN_ANGSTROM = 0.529177210903
 
@@ -839,6 +863,306 @@ class Assignment:
         of rotor_shift (they get no entry; shift_entries)."""
 
         return [list(g.bond) for g in self.rotors if int(harmonic) % int(g.m)]
+
+    def rotor_substituents(self, group):
+        """
+        ({a: atoms, b: atoms}) the neighbours of either end atom of the rotor
+        bond (a, b) without the bond itself, sorted (z-matrix bonds).
+        """
+
+        a, b = (int(x) for x in group.bond)
+        out = {a: set(), b: set()}
+        for i, j in self.z_matrix['bonds']:
+            for p, q in ((int(i), int(j)), (int(j), int(i))):
+                if p in out and {p, q} != {a, b}:
+                    out[p].add(q)
+        return {end: sorted(atoms) for end, atoms in out.items()}
+
+    def rotation_group_ok(self, group):
+        """
+        True if the rotation-shift law s = A cos(phi) + B cos(2 phi) has the
+        symmetry of the rotor: m is 1 or 2 and either end has one or two
+        substituents (planar ends: torsions to the two substituents of an end
+        differ by pi).
+        """
+
+        return (int(group.m) in (1, 2) and all(
+            len(atoms) in (1, 2)
+            for atoms in self.rotor_substituents(group).values()))
+
+    def rotation_entries(self):
+        """
+        The rotation_shift entries: per rotor group that rotation_group_ok
+        accepts, one entry per bond and angle row next to the rotor bond (the
+        roles ROTATION_ROLES), in the order of the groups and then of the
+        rows. rotation_skipped names the other groups.
+
+        The feature side relates the row to the group's reference torsion
+        phi: the row's own torsion is phi (+1) or phi + pi (-1), so that
+        cos(own torsion) = side cos(phi). The own torsion of a row runs
+        between two atoms, one per end: the row's substituent at its end
+        (roles bond and angle) or that end's main substituent (roles axis and
+        opposite), and the main substituent of the other end. The main
+        substituent of an end is its only one, or the only heavy one of two;
+        an end with two heavy or two light substituents has none, and side is
+        0 (the two torsions differ by pi: cos(phi) does not tell them apart,
+        cos(2 phi) is the same for both).
+
+        :return:
+            A list of dicts {'kind', 'rotor', 'row' (the atoms of the row),
+            'role', 'context', 'row_features' {'side'}}.
+        """
+
+        out = []
+        for group in self.rotors:
+            if not self.rotation_group_ok(group):
+                continue
+            a, b = (int(x) for x in group.bond)
+            subs = self.rotor_substituents(group)
+            reference = [int(x) for x in self.rows[group.reference_row].atoms]
+            if reference[1] != a:
+                reference = reference[::-1]
+            first = {a: reference[0], b: reference[3]}
+
+            def main(end):
+                if len(subs[end]) == 1:
+                    return subs[end][0]
+                heavy = [x for x in subs[end] if self.labels[x] != 'H']
+                return heavy[0] if len(heavy) == 1 else None
+
+            def side(at_a, at_b):
+                if at_a is None or at_b is None:
+                    return 0.0
+                same = (at_a == first[a]) == (at_b == first[b])
+                return 1.0 if same else -1.0
+
+            for row in self.rows:
+                atoms = [int(x) for x in row.atoms]
+                own = {a: main(a), b: main(b)}
+                if row.kind == 'bond':
+                    shared = [x for x in atoms if x in (a, b)]
+                    if len(shared) == 2:
+                        role = 'axis'
+                    elif len(shared) == 1:
+                        role = 'bond'
+                        own[shared[0]] = [x for x in atoms
+                                          if x != shared[0]][0]
+                    else:
+                        continue
+                elif row.kind == 'angle' and atoms[1] in (a, b):
+                    end = atoms[1]
+                    arms = [x for x in (atoms[0], atoms[2])
+                            if x not in (a, b)]
+                    if len(arms) == 1:
+                        role = 'angle'
+                        own[end] = arms[0]
+                    else:
+                        role = 'opposite'
+                else:
+                    continue
+                out.append({
+                    'kind': 'rotation_shift',
+                    'rotor': [a, b],
+                    'row': atoms,
+                    'role': role,
+                    'context': (f'rotation_shift:{role}:'
+                                f'{self.rotor_class(group)}|{row.class_key}'),
+                    'row_features': {'side': side(own[a], own[b])},
+                })
+        return out
+
+    def rotation_skipped(self):
+        """The rotor bonds without rotation_shift entries
+        (rotation_group_ok)."""
+
+        return [list(g.bond) for g in self.rotors
+                if not self.rotation_group_ok(g)]
+
+    # -------------------------------------------------------------- CH3 groups
+
+    def _torsion(self, *atoms):
+        """The torsion (radian) of four atoms at the typing geometry."""
+
+        x = np.asarray(self.coordinates_bohr, dtype=float).reshape(-1, 3)
+        i, j, k, l = (x[int(a)] for a in atoms)
+        axis = (k - j) / np.linalg.norm(k - j)
+        v, w = (u - (u @ axis) * axis for u in (i - j, l - k))
+        return math.atan2(float(np.cross(axis, v) @ w), float(v @ w))
+
+    def methyl_groups(self):
+        """
+        The CH3 groups whose neighbour X has further neighbours Y, in the
+        order of the carbon atoms.
+
+        :return:
+            A list of dicts: 'carbon', 'hydrogens' (3), 'neighbour' (X),
+            'others' (the atoms Y), 'types' (the angle classes C-X-Y,
+            sorted), 'rotor' (the RotorGroup of the bond C-X, or None),
+            'steps' ({(H, Y): the ideal offset of the torsion H-C-X-Y from
+            the group's reference torsion in steps of 60 deg, 0 to 5}, or
+            None), 'problem' (why the group can not get a law, or None) and
+            'crowded_by' (the heavy atoms that crowd it, methyl_crowding).
+        """
+
+        near = [[] for _ in self.labels]
+        for i, j in self.z_matrix['bonds']:
+            near[int(i)].append(int(j))
+            near[int(j)].append(int(i))
+        rotors = {tuple(g.bond): g for g in self.rotors}
+        out = []
+        for carbon, atoms in enumerate(near):
+            hydrogens = sorted(a for a in atoms if self.labels[a] == 'H')
+            if (self.labels[carbon] != 'C' or len(atoms) != 4 or
+                    len(hydrogens) != 3):
+                continue
+            x = [a for a in atoms if a not in hydrogens][0]
+            others = sorted(a for a in near[x] if a != carbon)
+            if not others:
+                continue
+            group = rotors.get(tuple(sorted((carbon, x))))
+            steps, problem = None, None
+            if group is None:
+                problem = 'its bond has no rotor group'
+            elif int(group.m) % 3:
+                problem = (f'its rotor has the periodicity {group.m}, not a '
+                           'multiple of 3')
+            else:
+                start = self._torsion(*self.rows[group.reference_row].atoms)
+                steps = {(h, y): round(math.degrees(
+                    self._torsion(h, carbon, x, y) - start) /
+                    METHYL_STEP_DEG) % 6 for h in hydrogens for y in others}
+                if (any(sorted((steps[h, y] - steps[hydrogens[0], y]) % 6
+                               for h in hydrogens) != [0, 2, 4]
+                        for y in others) or
+                        len({steps[hydrogens[0], y] for y in others}) !=
+                        len(others)):
+                    steps = None
+                    problem = ('the typing geometry is too distorted to '
+                               'order its torsions')
+            out.append({
+                'carbon': carbon, 'hydrogens': hydrogens, 'neighbour': x,
+                'others': others,
+                'types': sorted({self._methyl_type(carbon, x, y)
+                                 for y in others}),
+                'rotor': group, 'steps': steps, 'problem': problem,
+                'crowded_by': self.methyl_crowding(carbon, x, near)})
+        return out
+
+    def _methyl_type(self, carbon, x, y):
+        return class_key('angle', [self.gaff_types[a] for a in (carbon, x, y)])
+
+    def methyl_crowding(self, carbon, x, near):
+        """
+        The heavy atoms Z three bonds from the carbon of a CH3 group (C-X-Y-Z)
+        that stand cis to it at the typing geometry (|torsion| below
+        METHYL_CIS_DEG) and are close to its hydrogens: Z has four neighbours
+        (CH3 against CH3 or CH2R, as in cis-2-butene and o-xylene), or X and Y
+        have three neighbours each and Z is not terminal, or Z is heavier than
+        fluorine. The turn of such a group depends on more than the torsions
+        about its own bond.
+        """
+
+        out = set()
+        for y in near[x]:
+            if y == carbon:
+                continue
+            for z in near[y]:
+                if (z in (x, carbon) or self.labels[z] == 'H' or
+                        abs(self._torsion(carbon, x, y, z)) >=
+                        math.radians(METHYL_CIS_DEG)):
+                    continue
+                if (len(near[z]) >= 4 or
+                        (len(near[x]) == len(near[y]) == 3 and
+                         len(near[z]) > 1) or
+                        self.labels[z] not in ('B', 'C', 'N', 'O', 'F')):
+                    out.add(z)
+        return sorted(out)
+
+    def methyl_entries(self):
+        """
+        The methyl_shift entries: per CH3 group (methyl_groups, without those
+        with a problem), row at it and angle class C-X-Y one entry, in the
+        order of the groups, then of the rows, then of the classes.
+
+        The shift of a row is the sum over its torsions H-C-X-Y of one
+        function f of the entry's role and angle class. A row with H or Y
+        among its atoms has the torsions of these atoms only (CH, XCH, HCH:
+        its own hydrogens and every Y; XY, CXY, YXY: every hydrogen and its
+        own Y), CX has all. Each torsion is the group's reference torsion phi
+        plus an ideal offset theta (a multiple of 60 deg), so the sum is
+
+            sum_k c_k [cos_k cos(k phi) - sin_k sin(k phi)],  k = 1, 2, 3
+
+        with the row features cos_k = sum cos(k theta), sin_k = sum
+        sin(k theta).
+
+        Two CH3 groups on one bond (ethane): the rows of X are those of the
+        other group's hydrogens and get their entries from it; the bond C-X
+        gets them from the first group only.
+
+        :return:
+            A list of dicts {'kind', 'rotor', 'carbon', 'row' (the atoms of
+            the row), 'role', 'context', 'row_features'}.
+        """
+
+        out = []
+        groups = [g for g in self.methyl_groups() if g['problem'] is None]
+        carbons = {g['carbon'] for g in groups}
+        for item in groups:
+            carbon, x = item['carbon'], item['neighbour']
+            hydrogens, others = set(item['hydrogens']), set(item['others'])
+            pair = x in carbons
+            for row in self.rows:
+                if row.kind not in ('bond', 'angle'):
+                    continue
+                atoms = [int(a) for a in row.atoms]
+                role = self._methyl_role(atoms, carbon, x, hydrogens, others)
+                if role is None or (pair and (
+                        role in ('XY', 'CXY', 'YXY') or
+                        (role == 'CX' and x < carbon))):
+                    continue
+                own_h = sorted(hydrogens & set(atoms)) or item['hydrogens']
+                own_y = sorted(others & set(atoms)) or item['others']
+                by_type = {}
+                for y in own_y:
+                    by_type.setdefault(self._methyl_type(carbon, x, y),
+                                       []).append(y)
+                for key, ys in sorted(by_type.items()):
+                    theta = [math.radians(METHYL_STEP_DEG *
+                                          item['steps'][h, y])
+                             for h in own_h for y in ys]
+                    features = {}
+                    for name, function in (('cos', math.cos),
+                                           ('sin', math.sin)):
+                        for k in (1, 2, 3):
+                            # + 0.0: no negative zero in the key
+                            features[f'{name}{k}'] = round(
+                                sum(function(k * t) for t in theta), 12) + 0.0
+                    out.append({
+                        'kind': 'methyl_shift',
+                        'rotor': sorted((carbon, x)),
+                        'carbon': carbon,
+                        'row': atoms,
+                        'role': role,
+                        'context': f'methyl_shift:{role}:{key}',
+                        'row_features': features,
+                    })
+        return out
+
+    @staticmethod
+    def _methyl_role(atoms, carbon, x, hydrogens, others):
+        """The role of a bond or angle row at a CH3 group, or None."""
+
+        n_h, n_y = (sum(a in s for a in atoms) for s in (hydrogens, others))
+        if len(atoms) == 2:
+            if carbon in atoms:
+                return 'CH' if n_h else 'CX'
+            return 'XY' if x in atoms and n_y else None
+        if atoms[1] == carbon:
+            return 'HCH' if n_h == 2 else 'XCH'
+        if atoms[1] == x:
+            return 'YXY' if n_y == 2 else 'CXY'
+        return None
 
     def pair_rows(self, relations=RELATIONS):
         """

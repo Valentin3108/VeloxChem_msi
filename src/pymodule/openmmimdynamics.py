@@ -1651,7 +1651,20 @@ class OpenMMIMDynamics:
 
             symmetry_groups = _determine_cX_symmetry_groups(molecule)
 
-            if not self.use_symmetry:
+            # >>> msi-library (2026-12-30): the symmetric copies of the CX3
+            # groups need their hydrogens in the weights (else the driver
+            # stops); an MSI class library with the methyl shift switches the
+            # copies on
+            copies = int_driver.permutation_symmetry in ('methyl', 'all')
+            if self.use_symmetry and copies and symmetry_groups[1]:
+                self.ostream.print_info(
+                    'The interpolation sums over the symmetric copies of the '
+                    'CX3 groups (permutation_symmetry '
+                    f"'{int_driver.permutation_symmetry}'): use_symmetry is "
+                    'not used, their hydrogens stay in the weights.')
+                self.ostream.flush()
+            # <<< msi-library
+            if not self.use_symmetry or copies:
                 symmetry_groups = (symmetry_groups[0], [], symmetry_groups[2])
             elif symmetry_groups[1]:
                 msg = 'use_symmetry=True: CX3 hydrogens are excluded from '

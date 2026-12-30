@@ -125,6 +125,18 @@ terms>': a datapoint re-derives g and H from its Cartesian data when the
 key changes, so a datapoint described without couplings is re-derived when
 couplings come.
 
+Twist energy (twist_energy=True, default False; imtwistenergy): the energy
+Delta_E(dtau) of the rotation beyond the second order in F, fitted to the
+datapoints of the driver, is added to the energy of the model. It is 0 up to
+second order at the datapoint, so g, H and the key do not depend on it; for a
+molecule with exactly two rotors the kind two_rotor is switched off (in the
+key, as with couplings_off).
+
+Contact energy (contact_energy=True, default False; imcontactenergy): g and H
+are those of the datapoint without the contact energy of the library
+(InterpolationDatapoint.apply_row_description), and the driver adds it at the
+geometry. The key holds it, so a datapoint described without it is re-derived.
+
 Units: bohr, radian, hartree. No QM anywhere in this module.
 """
 
@@ -137,6 +149,9 @@ from .imrowdescription import RowDescription
 from .imclassassignment import Assignment, Z_KEYS
 from .imclasslibrary import MSIClassLibrary, R_ANGLE_SIN_FLOOR
 from .imlibrarycouplings import CouplingTerms, G7_MODES
+from .imcontactenergy import ContactEnergy
+from .imtwistenergy import (TwistEnergy, effective_couplings_off,
+                            twist_energy_problems)
 
 ROW_FAMILIES = ('bond_power', 'angle_mix', 'proper_2sin', 'improper_2tan')
 ROW_FAMILY_KIND = {'bond_power': 'bond', 'angle_mix': 'angle',
@@ -338,11 +353,16 @@ class LibraryRowDescription(RowDescription):
           record (imlibrarycouplings.worst_case_g7).
         - couplings_applied: True if coupling terms are applied.
         - inverse_method: 'qr' (default) or 'svd'.
+        - twist_energy: the TwistEnergy of the molecule, or None (switched
+          off, or not applicable: a warning). It acts once it is fitted
+          (TwistEnergy.update; imlibraryworkflow.driver_row_description does
+          it for a driver).
+        - contact_energy: the ContactEnergy of the molecule, or None.
     """
 
     def __init__(self, library, assignment, z_matrix, labels=None,
                  inverse_method='qr', couplings=True, g7='scale',
-                 couplings_off=None):
+                 couplings_off=None, twist_energy=False, contact_energy=False):
         """
         Initializes the description of the rows of z_matrix.
 
@@ -368,6 +388,11 @@ class LibraryRowDescription(RowDescription):
             S5d: coupling kinds of the library not applied (default None:
             every kind), e.g. ['two_rotor']. G7 acts per key, and a key
             belongs to one kind, so the other kinds keep their strengths.
+        :param twist_energy:
+            True: with the twist-energy correction (default False).
+        :param contact_energy:
+            True: with the contact energy of the library, which must hold it
+            (default False).
         """
 
         if not isinstance(library, MSIClassLibrary):
@@ -399,7 +424,10 @@ class LibraryRowDescription(RowDescription):
             g7 in G7_MODES,
             f'LibraryRowDescription: g7 must be one of {G7_MODES}')
 
-        report = library.resolve(assignment, g7=g7)
+        report = library.resolve(assignment, g7=g7,
+                                 contact_energy=contact_energy)
+        self.contact_energy = (ContactEnergy(library, assignment)
+                               if contact_energy else None)
 
         self.library_id = library.library_id
         self.library_sha256 = library.content_sha256
@@ -504,6 +532,19 @@ class LibraryRowDescription(RowDescription):
                     constants['sin_floor'] = self.sin_floor[rows]
                 self._forms.append((family, rows, constants))
 
+        # the twist-energy correction; two rotors: in place of two_rotor
+        self.twist_energy = None
+        if twist_energy:
+            problems = twist_energy_problems(assignment)
+            if problems:
+                self.warnings.append('twist energy: not applied, '
+                                     + '; '.join(problems))
+            else:
+                self.twist_energy = TwistEnergy(library, assignment,
+                                                self.contact_energy)
+                couplings_off = effective_couplings_off(library, assignment,
+                                                        couplings_off)
+
         # couplings (stage S4): the library's entries with the strengths
         # after G7 (resolve); the laws are evaluated at each datapoint
         # S5d: the kinds of couplings_off are left out
@@ -541,12 +582,15 @@ class LibraryRowDescription(RowDescription):
             self.key = self.key + ('chain:' + '>'.join(library.chain),)
         else:
             self.fallback_chain = None
+        if self.contact_energy is not None:
+            self.key = self.key + (self.contact_energy.key,)
 
     @classmethod
     def from_molecule(cls, library, molecule, z_matrix, rotatable_bonds=None,
                       rotor_overrides=None, drop_improper_h_dihedrals=False,
                       inverse_method='qr', couplings=True, g7='scale',
-                      couplings_off=None):
+                      couplings_off=None, twist_energy=False,
+                      contact_energy=False):
         """
         Types the molecule on the given rows and returns its description.
 
@@ -571,6 +615,8 @@ class LibraryRowDescription(RowDescription):
             Apply the library's couplings (default True).
         :param g7:
             'scale' (default) or 'record'.
+        :param couplings_off, twist_energy, contact_energy:
+            See the constructor.
         """
 
         if not isinstance(library, MSIClassLibrary):
@@ -584,7 +630,8 @@ class LibraryRowDescription(RowDescription):
                                     rotatable_bonds)
         return cls(library, assignment, z_matrix, molecule.get_labels(),
                    inverse_method=inverse_method, couplings=couplings, g7=g7,
-                   couplings_off=couplings_off)
+                   couplings_off=couplings_off, twist_energy=twist_energy,
+                   contact_energy=contact_energy)
 
     # -------------------------------------------------------------- per datapoint
 
@@ -879,8 +926,8 @@ class LibraryRowDescription(RowDescription):
         for targets, parts in derivatives:
             for i, c in parts.items():
                 rows = self.rotors[i].rows
-                for t in targets:
-                    out[t, rows] += c / len(rows)
+                for t, slope in zip(targets, np.broadcast_to(c, len(targets))):
+                    out[t, rows] += slope / len(rows)
         if pair is not None:
             n = self.couplings.n_block
             out[:n, :n] += np.diag(chain[:n] * ku)
@@ -929,7 +976,8 @@ class LibraryRowDescription(RowDescription):
         window_deg of the driver are not used: the rotor groups of the
         library decide. With couplings that act at the datapoint the model
         is evaluated at d + Delta (imlibrarycouplings), with the chain rule
-        through the increments.
+        through the increments. With a fitted twist energy its correction is
+        added (imtwistenergy).
 
         :param energy, g, hessian:
             E0, g and H of the datapoint in the rows of this description.
@@ -971,9 +1019,19 @@ class LibraryRowDescription(RowDescription):
                 total = slope[targets].sum()
                 for i, c in parts.items():
                     rows = self.rotors[i].rows
-                    internal[rows] += total * c / len(rows)
+                    # one slope for all target rows, or one per row
+                    # (methyl_shift)
+                    value = total * c if np.ndim(c) == 0 else slope[targets] @ c
+                    internal[rows] += value / len(rows)
             if pair is not None:
                 n = coupled.n_block
                 internal[:n] += chain[:n] * (slope[:n] * ku +
                                              pair.T @ (slope[:n] * u[:n]))
+        twist = self.twist_energy
+        if twist is not None and twist.coefficients is not None:
+            extra, by_twist = twist.correction(p0, self._states(collective),
+                                               self.rotor_curvature(p0))
+            energy = energy + extra
+            for (rows, *_), value in zip(collective, by_twist):
+                internal[rows] += value / len(rows)
         return energy + d @ g + 0.5 * d @ hd, b_matrix.T @ internal, internal

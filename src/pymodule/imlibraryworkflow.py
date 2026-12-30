@@ -79,6 +79,30 @@ IMForceFieldGenerator with the same names, set by the entry points):
     description_couplings_off     S5d: None (default) or coupling kinds of
                                   the library not applied, e.g. ['two_rotor'];
                                   recorded, and in the description key
+    description_twist_energy      False (default) or True: the twist-energy
+                                  correction (imtwistenergy), fitted to the
+                                  datapoints of each driver, again whenever
+                                  they change; recorded if True. At every QM
+                                  check of a construction the errors with and
+                                  without it are printed and written to
+                                  <database>_twist_energy_checks.jsonl
+                                  (twist_energy_check)
+    description_methyl_law        True (default) or False: with a library that
+                                  holds the kind methyl_shift, its shift of
+                                  the rows at CH3 groups and, together with
+                                  it, the symmetric copies of these groups
+                                  (permutation_symmetry 'methyl',
+                                  copies_after). False: neither. Without
+                                  effect for a library without the kind;
+                                  recorded if the library holds it
+    description_contact_energy    True (default) or False: with a library that
+                                  holds the block contact_energy, the energy
+                                  of the contacts between atoms that are not
+                                  bonded (imcontactenergy) is taken off the
+                                  datapoints when they are described and added
+                                  at the geometry; the database keeps the QM
+                                  data. Without effect for a library without
+                                  the block; recorded if the library holds it
 
 S5e (the S5d Verifier's findings, records/S5/verifier_S5d.md): describe_driver
 and library_summary describe with the target's couplings and couplings_off,
@@ -185,24 +209,35 @@ import json
 import math
 import os
 import time
+import weakref
 from pathlib import Path
 
 import numpy as np
 
 from .errorhandler import assert_msg_critical
+from .imcontactenergy import BLOCK as CONTACT_BLOCK, report_text
+from .imtwistenergy import effective_couplings_off, twist_energy_problems
 
 LIBRARY_KEYS = ('description_library', 'description_g7',
                 'description_couplings', 'description_rotatable_bonds',
                 'description_rotor_overrides', 'description_library_override',
                 'description_typing_xyz', 'description_fallback_chain',
-                'description_couplings_off')
+                'description_couplings_off', 'description_twist_energy',
+                'description_methyl_law', 'description_contact_energy')
 DEFAULTS = {'description_library': None, 'description_g7': 'scale',
             'description_couplings': True, 'description_rotatable_bonds': None,
             'description_rotor_overrides': None,
             'description_library_override': False,
             'description_typing_xyz': None,
             'description_fallback_chain': None,
-            'description_couplings_off': None}
+            'description_couplings_off': None,
+            'description_twist_energy': False,
+            'description_methyl_law': True,
+            'description_contact_energy': True}
+METHYL_KIND = 'methyl_shift'
+MANY_COPIES = 81  # evaluations per energy (4 CH3 groups) worth a warning
+# the copies of imseedsymmetry (its PERMUTATIONS_KEY)
+SYMMETRY_KEY = 'symmetry_permutations'
 R_SWITCHES = ('bond_scale', 'bond_rule', 'angle_rule', 'exo_sat_lever',
               'rotor_form')
 RECORD_ATTR = 'msi_description_library'
@@ -364,7 +399,9 @@ def update_library_settings(obj, settings):
             assert_msg_critical(value in G7_MODES,
                                 f'description_g7 must be one of {G7_MODES}, '
                                 f'not {settings[key]!r}')
-        elif key in ('description_couplings', 'description_library_override'):
+        elif key in ('description_couplings', 'description_library_override',
+                     'description_twist_energy', 'description_methyl_law',
+                     'description_contact_energy'):
             value = _bool(value, key)
         elif key == 'description_rotatable_bonds':
             value = _bonds(value, key)
@@ -401,6 +438,153 @@ def check_library_options(library, obj):
     return view
 
 
+def kinds_off(library, settings):
+    """The coupling kinds not applied: description_couplings_off, and
+    methyl_shift with description_methyl_law False (a sorted list or None)."""
+
+    off = set(settings['description_couplings_off'] or [])
+    if (not settings['description_methyl_law'] and
+            METHYL_KIND in library.data['couplings']['kinds']):
+        off.add(METHYL_KIND)
+    return sorted(off) or None
+
+
+def uses_contact_energy(library, settings):
+    """True if the library holds a contact energy and the settings do not
+    switch it off."""
+
+    return (CONTACT_BLOCK in library.data and
+            bool(settings['description_contact_energy']))
+
+
+def wants_methyl_copies(target):
+    """
+    True if the library settings of a target (a settings dict, driver or
+    generator) ask for the symmetric copies of the CH3 groups: a library that
+    holds methyl_shift, and description_methyl_law on.
+    """
+
+    get = (target.get if isinstance(target, dict) else
+           lambda key, default: getattr(target, key, default))
+    path = get('description_library', None)
+    return (path is not None and
+            _bool(get('description_methyl_law', True),
+                  'description_methyl_law') and
+            METHYL_KIND in load_library(path).data['couplings']['kinds'])
+
+
+def copies_after(value, wanted, wanted_before=False):
+    """
+    permutation_symmetry after the library settings changed: 'none' becomes
+    'methyl' when they begin to ask for the copies of the CH3 groups
+    (wants_methyl_copies), 'methyl' becomes 'none' when they stop. Every other
+    value stays, and so does a value set after the library was.
+    """
+
+    value = str(value or 'none').lower()
+    if wanted and not wanted_before and value == 'none':
+        return 'methyl'
+    if wanted_before and not wanted and value == 'methyl':
+        return 'none'
+    return value
+
+
+def add_methyl_copies(settings, wanted_before=False):
+    """copies_after on a settings dict (in place); not with the copies of
+    imseedsymmetry ('symmetry_permutations'), which hold them already."""
+
+    if settings.get(SYMMETRY_KEY) is None:
+        value = settings.get('permutation_symmetry')
+        new = copies_after(value, wants_methyl_copies(settings), wanted_before)
+        if new != str(value or 'none').lower():
+            settings['permutation_symmetry'] = new
+
+
+def driver_copies(driver, settings, wanted_before):
+    """
+    The same for a driver after update_settings(settings): a value that these
+    settings give stays.
+    """
+
+    if (settings.get('permutation_symmetry') is None and
+            settings.get(SYMMETRY_KEY) is None):
+        driver.permutation_symmetry = copies_after(
+            driver.permutation_symmetry, wants_methyl_copies(driver),
+            wanted_before)
+
+
+def methyl_copies_possible(driver):
+    """
+    False, with a warning, if a molecule has too many CH3 groups for the copies
+    that came with its library (InterpolationDriver._get_permutations; the
+    shift of the library still acts). Without such a library too many copies
+    stay an error. From MANY_COPIES on, their cost is a warning.
+    """
+
+    from .impermutations import MAX_PERMUTATIONS, methyl_rotations
+
+    if driver.permutation_symmetry != 'methyl' or not wants_methyl_copies(
+            driver):
+        return True
+    n = len(methyl_rotations(driver.impes_coordinate.z_matrix_dict['bonds'],
+                             driver.molecule.get_labels()))
+    if 3**n <= MAX_PERMUTATIONS:
+        if 3**n >= MANY_COPIES:
+            driver.ostream.print_warning(
+                f'MSI class library: the symmetric copies of the {n} CH3 '
+                f'groups take {3**n} evaluations per energy. Set '
+                "permutation_symmetry = 'none' after use_msi_library to leave "
+                'them out; the shift of the library still acts.')
+            driver.ostream.flush()
+        return True
+    driver.ostream.print_warning(
+        f'MSI class library: the molecule has {n} CH3 groups; their {3**n} '
+        f'symmetric copies exceed {MAX_PERMUTATIONS} and are left out. The '
+        'shift of the library still acts.')
+    driver.ostream.flush()
+    return False
+
+
+def yield_methyl_copies(generator):
+    """
+    The copies that came with a generator's library are given up for those of
+    imseedsymmetry with relabel='sum', which hold the turns of the CH3 groups
+    already (both would count them twice): permutation_symmetry 'methyl'
+    becomes 'none' in its interpolation settings.
+    """
+
+    changed = (str(generator.permutation_symmetry).lower() == 'methyl' and
+               wants_methyl_copies(generator))
+    for name in ('states_interpolation_settings',
+                 'sampling_states_interpolation_settings'):
+        for settings in (getattr(generator, name, None) or {}).values():
+            if (isinstance(settings, dict) and
+                    str(settings.get('permutation_symmetry')).lower() ==
+                    'methyl' and wants_methyl_copies(settings)):
+                settings['permutation_symmetry'] = 'none'
+                changed = True
+    if changed:
+        generator.permutation_symmetry = 'none'
+        generator.ostream.print_info(
+            "MSI class library: permutation_symmetry 'methyl' is not used; the "
+            'symmetric database holds the copies of the CH3 groups already.')
+        generator.ostream.flush()
+
+
+def _copies_text(target):
+    """The copies a generator, driver or settings dict has now."""
+
+    if isinstance(target, dict):
+        if target.get(SYMMETRY_KEY) is not None:
+            return f'; copies: {SYMMETRY_KEY}'
+        value = target.get('permutation_symmetry')
+        if value is None and wants_methyl_copies(target):
+            value = 'methyl'
+    else:
+        value = getattr(target, 'permutation_symmetry', None)
+    return f"; permutation_symmetry '{value or 'none'}'"
+
+
 def _refuse_switches(owner, values):
     """Refuses a library together with R's switches or eq bond lengths."""
 
@@ -429,6 +613,10 @@ def check_driver_settings(driver):
     """
 
     if getattr(driver, 'description_library', None) is None:
+        assert_msg_critical(
+            not getattr(driver, 'description_twist_energy', False),
+            'InterpolationDriver: description_twist_energy needs a library '
+            '(description_library)')
         return
     _refuse_switches('InterpolationDriver',
                      {name: getattr(driver, name, None) for name in
@@ -621,6 +809,7 @@ def driver_row_description(driver):
     cached = driver.row_description
     if (isinstance(cached, LibraryRowDescription) and
             getattr(cached, '_driver_inputs', None) == inputs):
+        update_twist_energy(driver, cached)
         return cached
 
     check_driver_settings(driver)
@@ -640,7 +829,9 @@ def driver_row_description(driver):
         library, assignment, z_matrix, list(labels),
         couplings=settings['description_couplings'],
         g7=settings['description_g7'],
-        couplings_off=settings['description_couplings_off'])
+        couplings_off=kinds_off(library, settings),
+        twist_energy=settings['description_twist_energy'],
+        contact_energy=uses_contact_energy(library, settings))
     used = [list(b) for b in assignment.rotatable_bonds]
     desc._driver_inputs = inputs
     desc.assignment = assignment
@@ -653,7 +844,12 @@ def driver_row_description(driver):
         'key': list(desc.key),
         'g7': settings['description_g7'],
         'couplings': bool(settings['description_couplings']),
-        'couplings_off': settings['description_couplings_off'],
+        # with the twist energy also two_rotor, which it replaces, and
+        # methyl_shift with description_methyl_law False
+        'couplings_off': desc.couplings_off,
+        'twist_energy': None,
+        'contact_energy': (None if desc.contact_energy is None else
+                           desc.contact_energy.report()),
         'fallback_chain': list(library.chain),
         'fallback_chain_of_file': list(library.data['fallback_chain']),
         'rotatable_bonds': used,
@@ -687,10 +883,169 @@ def driver_row_description(driver):
             + f"; rotatable bonds {used} from the {source}; typing geometry: "
             f"{geometry}."
             + ('' if mixed is None else f' The database is mixed: {mixed}.'))
+        if desc.twist_energy is not None:
+            ostream.print_info('MSI class library: twist-energy correction on '
+                               '(fitted to the datapoints)')
+        for line in contact_lines(desc):
+            ostream.print_info(f'MSI class library: {line}')
         for line in desc.warnings:
             ostream.print_info(f'  library warning: {line}')
         ostream.flush()
+    update_twist_energy(driver, desc)
     return desc
+
+
+def contact_lines(desc):
+    """The text of the contact energy of a description (none without it)."""
+
+    if desc.contact_energy is None:
+        return []
+    return report_text(desc.contact_energy.report(), desc.rotor_entries)
+
+
+# ------------------------------------------------------------ the twist energy
+
+def update_twist_energy(driver, desc):
+    """
+    Fits the twist energy of a driver's description to its datapoints if they
+    changed since the last fit; a warning of the fit is printed once per
+    process, database and case.
+    """
+
+    twist = desc.twist_energy
+    if twist is None or not twist.update(driver.qm_data_points):
+        return
+    desc.driver_report['twist_energy'] = twist.report()
+    ostream = getattr(driver, 'ostream', None)
+    database = getattr(driver, 'imforcefield_file', None) or 'no database'
+    for text in twist.warnings():
+        case = 'left-out' if 'do not inform' in text else 'misfit'
+        _warn_once(ostream, database,
+                   ('twist-energy', case, desc.library_sha256, twist.n_points),
+                   f'{database}: {text}')
+
+
+# the driver without the correction of every driver that was compared
+_WITHOUT_TWIST = weakref.WeakKeyDictionary()
+_DESCRIBED = ('described_key', 'described_p0', 'described_gradient',
+              'described_hessian', 'described_sums',
+              'described_contact_energy')
+
+
+def compute_without_twist_energy(driver, molecule):
+    """
+    (energy, gradient (N, 3)) in hartree and bohr at a molecule of the driver
+    with description_twist_energy False and nothing else changed (for two
+    rotors the library's two_rotor acts again). It is computed on shallow
+    copies: the driver, its datapoints and its last results stay as they are.
+    No QM.
+    """
+
+    from .outputstream import OutputStream
+
+    row_description, described = _WITHOUT_TWIST.get(driver, (None, {}))
+    points = []
+    for point in driver.qm_data_points:
+        new = copy.copy(point)
+        if id(point) in described and described[id(point)][0] is point:
+            for name in _DESCRIBED:
+                setattr(new, name, getattr(described[id(point)][1], name))
+        points.append(new)
+    twin = copy.copy(driver)
+    twin.ostream = OutputStream(None)
+    twin.impes_coordinate = copy.copy(driver.impes_coordinate)
+    twin._z_matrix_checked_datapoints = weakref.WeakKeyDictionary()
+    twin.pair_term_records = None
+    twin.qm_data_points = points
+    twin.description_twist_energy = False
+    twin.row_description = row_description
+    twin.compute(molecule)
+    _WITHOUT_TWIST[driver] = (twin.row_description, {
+        id(a): (a, b) for a, b in zip(driver.qm_data_points, points)})
+    return (float(twin.impes_coordinate.energy),
+            np.array(twin.impes_coordinate.gradient, dtype=float))
+
+
+def twist_energy_check_file(database):
+    """The file of the QM-check log of a database."""
+
+    path = Path(os.fspath(database))
+    return path.with_name(path.stem + '_twist_energy_checks.jsonl')
+
+
+def twist_energy_check(driver, molecule, qm_energy, qm_gradient, root=0):
+    """
+    The log of a QM check of a construction (IMDatabasePointCollecter.
+    point_correlation_check): the errors of the interpolation at the molecule
+    of the driver's last compute, with the twist-energy correction and without
+    it, printed and added as one JSON line to twist_energy_check_file. Does
+    nothing without the correction. The datapoint decision and the driver are
+    not touched.
+
+    :param driver:
+        The InterpolationDriver of the running dynamics.
+    :param molecule:
+        The molecule of its last compute.
+    :param qm_energy, qm_gradient:
+        The QM energy (hartree) and gradient (hartree/bohr) there.
+    :param root:
+        The root (written to the log).
+
+    :return:
+        The logged dict, or None.
+    """
+
+    from .veloxchemlib import bohr_in_angstrom, hartree_in_kcalpermol
+
+    twist = getattr(getattr(driver, 'row_description', None), 'twist_energy',
+                    None)
+    if twist is None or twist.coefficients is None:
+        return None
+    to_kcal = hartree_in_kcalpermol()
+    target = np.asarray(qm_gradient, dtype=float).reshape(-1)
+
+    def errors(energy, gradient):
+        off = np.asarray(gradient, dtype=float).reshape(-1) - target
+        return {'energy_error_kcal_per_mol':
+                (float(energy) - float(qm_energy)) * to_kcal,
+                'gradient_rmsd_kcal_per_mol_per_angstrom':
+                float(np.sqrt(np.mean(off**2))) * to_kcal / bohr_in_angstrom()}
+
+    coordinate = driver.impes_coordinate
+    entry = {
+        'written_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'root': int(root), 'n_datapoints': len(driver.qm_data_points),
+        'twists_deg': [float(x) for x in np.degrees(twist.twists(
+            coordinate.internal_coordinates_values))],
+        'misfit': twist.misfit,
+        'with_correction': errors(coordinate.energy, coordinate.gradient),
+        'without_correction': errors(*compute_without_twist_energy(driver,
+                                                                   molecule))}
+    on, off = entry['with_correction'], entry['without_correction']
+    ostream = getattr(driver, 'ostream', None)
+    if ostream is not None:
+        ostream.print_line(
+            '  Twist-energy correction:  energy error '
+            f"{on['energy_error_kcal_per_mol']: .4f} kcal/mol with, "
+            f"{off['energy_error_kcal_per_mol']: .4f} without")
+        ostream.print_line(
+            '                            gradient RMSD '
+            f"{on['gradient_rmsd_kcal_per_mol_per_angstrom']: .4f} "
+            'kcal/mol/angstrom with, '
+            f"{off['gradient_rmsd_kcal_per_mol_per_angstrom']: .4f} without")
+        ostream.flush()
+    database = getattr(driver, 'imforcefield_file', None)
+    if database is not None:
+        fname = twist_energy_check_file(database)
+        try:
+            with open(fname, 'a') as log:
+                log.write(json.dumps(entry) + '\n')
+        except OSError as error:
+            # a log that can not be written does not stop a construction
+            _warn_once(ostream, fname, ('twist-energy-log',),
+                       f'{fname}: the twist-energy log was not written '
+                       f'({error})')
+    return entry
 
 
 def couplings_line(couplings, couplings_off):
@@ -723,7 +1078,8 @@ def describe_driver(driver, print_report=True):
                               g7=desc.g7_mode,
                               rotatable_bonds_source=desc.rotatable_bonds_source,
                               couplings=desc.driver_report['couplings'],
-                              couplings_off=desc.driver_report['couplings_off'])
+                              couplings_off=desc.driver_report['couplings_off'],
+                              contact_energy=desc.contact_energy is not None)
     report['driver'] = desc.driver_report
     report['text'].append(f"typing geometry: "
                           f"{desc.driver_report['typing_geometry']}")
@@ -731,6 +1087,8 @@ def describe_driver(driver, print_report=True):
                           "driver's description; its key holds it)")
     report['text'].append(couplings_line(desc.driver_report['couplings'],
                                          desc.driver_report['couplings_off']))
+    if desc.twist_energy is not None:
+        report['text'].extend(desc.twist_energy.text())
     # S5c (L-1): a mixed database (its record, now)
     mixed = _database_mixed(driver)
     report['driver']['database_mixed'] = mixed
@@ -793,6 +1151,8 @@ def driver_report(driver, print_report=False):
     report['database_mixed'] = _database_mixed(driver)
     report['wiring_switched_on'] = is_switched_on()
     report['warnings'] = list(desc.warnings)
+    if desc.twist_energy is not None:
+        report['warnings'].extend(desc.twist_energy.warnings())
     if not report['wiring_switched_on']:
         report['warnings'].append(
             'the MSI class library wiring is switched off: this driver\'s '
@@ -806,6 +1166,11 @@ def driver_report(driver, print_report=False):
                      'rotatable_bonds', 'rotatable_bonds_source',
                      'typing_geometry', 'wiring_switched_on'):
             ostream.print_info(f'{name}: {report[name]}')
+        if desc.twist_energy is not None:
+            for line in desc.twist_energy.text():
+                ostream.print_info(line)
+        for line in contact_lines(desc):
+            ostream.print_info(line)
         ostream.flush()
     return report
 
@@ -911,6 +1276,15 @@ def _record_of(point, library, n_before):
     typing = settings['description_typing_xyz']
     from ._version import __version__
     return {
+        # only if on: a record without the key was made without it
+        **({'twist_energy': True} if settings['description_twist_energy']
+           else {}),
+        # only for a library with the kind methyl_shift
+        **({'methyl_law': bool(settings['description_methyl_law'])}
+           if METHYL_KIND in library.data['couplings']['kinds'] else {}),
+        # only for a library with the block contact_energy
+        **({'contact_energy': bool(settings['description_contact_energy'])}
+           if CONTACT_BLOCK in library.data else {}),
         'schema': RECORD_SCHEMA,
         'library_id': library.library_id,
         'content_sha256': library.content_sha256,
@@ -1028,9 +1402,12 @@ def write_library_record(h5f, fname, point, n_before=None):
                    f"{record.get('library_id')} (description_library_override)")
         return
     new = _record_of(point, library, 0)
+    record.setdefault('twist_energy', False)
+    new.setdefault('twist_energy', False)
     differ = [k for k in ('g7', 'couplings', 'rotatable_bonds',
                           'rotor_overrides', 'fallback_chain',
-                          'couplings_off') if record.get(k) != new[k]]
+                          'couplings_off', 'twist_energy')
+              if record.get(k) != new[k]]
     if differ:
         _warn_once(getattr(point, 'ostream', None), fname,
                    ('write-settings', library.content_sha256,
@@ -1135,11 +1512,17 @@ def check_library_record(h5f, fname, point,
         _report_mixed(ostream, fname, record)
         return
     settings = library_settings_of(point)
+    record = dict({'twist_energy': False}, **record)
     differ = [(k, record.get(k), v) for k, v in (
         ('g7', settings['description_g7']),
         ('couplings', bool(settings['description_couplings'])),
         ('fallback_chain', settings['description_fallback_chain']),
-        ('couplings_off', settings['description_couplings_off']))
+        ('couplings_off', settings['description_couplings_off']),
+        ('twist_energy', bool(settings['description_twist_energy'])),
+        ('methyl_law', bool(settings['description_methyl_law'])
+         if METHYL_KIND in library.data['couplings']['kinds'] else None),
+        ('contact_energy', bool(settings['description_contact_energy'])
+         if CONTACT_BLOCK in library.data else None))
         if record.get(k) != v]
     if differ:
         _warn_once(ostream, fname,
@@ -1530,6 +1913,8 @@ def _compare_descriptions(database, frames, descriptions, molecule,
     for item in descriptions:
         label, kind, extra = _description_settings(item)
         settings = dict(base, **extra)
+        if 'permutation_symmetry' not in extra:
+            add_methyl_copies(settings)
         # a comparison may use any library (or none) on any database: the
         # record is reported, not enforced (S5c: also for 'native' and 'R',
         # which the M-2 check would refuse on the database of a generator
@@ -1757,7 +2142,7 @@ def library_summary(target, molecule=None, print_report=True, ostream=None):
                f"{' -> '.join(library.data['fallback_chain'])})"))
         lines.append(f"G7 mode {settings['description_g7']}; "
                      + couplings_line(settings['description_couplings'],
-                                      settings['description_couplings_off']))
+                                      kinds_off(library, settings)))
         lines.append(
             f"rotor overrides {settings['description_rotor_overrides']}; "
             'rotatable bonds '
@@ -1771,6 +2156,27 @@ def library_summary(target, molecule=None, print_report=True, ostream=None):
                "the generator's input molecule, the database record's or the "
                "molecule of the driver's first compute")
             + f"; override {settings['description_library_override']}")
+        if settings['description_twist_energy']:
+            lines.append(
+                'twist energy: on, fitted to the datapoints of each driver; '
+                + ("the library holds starting guesses"
+                   if library.data.get('twist_energy') else
+                   'the library holds no starting guess (block twist_energy)'))
+        if METHYL_KIND in library.data['couplings']['kinds']:
+            lines.append(
+                'CH3 groups: '
+                + ('shift of the library and symmetric copies on'
+                   if settings['description_methyl_law'] else
+                   'shift of the library and its automatic symmetric copies '
+                   'off (description_methyl_law)')
+                + _copies_text(target))
+        if CONTACT_BLOCK in library.data:
+            lines.append(
+                'contact energy: '
+                + ('on, taken off the datapoints when they are described and '
+                   'added at the geometry'
+                   if settings['description_contact_energy'] else
+                   'off (description_contact_energy)'))
         if molecule is not None:
             report = None
             if (isinstance(target, InterpolationDriver) and
@@ -1826,11 +2232,22 @@ def library_summary(target, molecule=None, print_report=True, ostream=None):
                     None if bonds is None else [tuple(b) for b in bonds])
                 # S5e (M-d2): the coupling entries marked as the target
                 # applies them
+                switched_off = kinds_off(library, settings)
+                twist_warnings = []
+                if settings['description_twist_energy']:
+                    twist_warnings = ['twist energy: not applied, ' + x for x
+                                      in twist_energy_problems(assignment)]
+                    switched_off = effective_couplings_off(
+                        library, assignment, switched_off)
                 report = library.describe(
                     assignment, print_report=False,
                     g7=settings['description_g7'],
                     couplings=settings['description_couplings'],
-                    couplings_off=settings['description_couplings_off'])
+                    couplings_off=switched_off,
+                    contact_energy=settings['description_contact_energy'])
+                report['warnings'] = (list(report.get('warnings', [])) +
+                                      twist_warnings)
+                report['text'].extend('warning: ' + x for x in twist_warnings)
                 out['rows_from'] = rows_from
             out['describe'] = report
             out['warnings'] = list(report.get('warnings', []))

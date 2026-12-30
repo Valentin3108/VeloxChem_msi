@@ -488,6 +488,13 @@ class InterpolationDriver:
         if self.permutation_symmetry == 'none':
             return [None]
         if self.permutations is None:
+            # >>> msi-library (2026-12-30): more CH3 groups than the copies
+            # that a library with the methyl shift switched on can hold
+            from .imlibraryworkflow import methyl_copies_possible
+            if not methyl_copies_possible(self):
+                self.permutations = [None]
+                return self.permutations
+            # <<< msi-library
             perms = feasible_permutations(self.impes_coordinate.z_matrix_dict['bonds'],
                                           self.molecule.get_labels(),
                                           self.permutation_symmetry)
@@ -1130,6 +1137,19 @@ class InterpolationDriver:
             data_point.described_hessian, data_point.described_sums, p,
             data_point.described_p0, b_matrix, rotor_form=self.rotor_form,
             window_deg=self.c5_window_deg)
+
+        # >>> msi-library (2026-12-30): the contact energy of a class library;
+        # the model above is that of the rest (apply_row_description)
+        contact = getattr(desc, 'contact_energy', None)
+        if contact is not None:
+            here, by_atom = contact.energy_gradient(
+                coordinate.cartesian_coordinates)
+            energy = energy + here - data_point.described_contact_energy
+            by_atom = by_atom.reshape(-1)
+            if coordinate.inv_sqrt_masses is not None:
+                by_atom = by_atom * np.reshape(coordinate.inv_sqrt_masses, -1)
+            gradient = gradient + by_atom
+        # <<< msi-library
 
         natm = data_point.cartesian_coordinates.shape[0]
         return energy, gradient.reshape(natm, 3), internal

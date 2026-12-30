@@ -116,7 +116,8 @@ class InterpolationDatapoint:
         - described_key, described_p0, described_gradient,
           described_hessian, described_sums: g and H in the rows of a
           RowDescription (set by apply_row_description, never written to the
-          database); described_key is the key of that description, None
+          database), with described_contact_energy the contact energy they
+          and the energy of the model leave out; described_key is the key of that description, None
           before. Reset described_key to None if gradient or hessian change.
     """
 
@@ -200,6 +201,7 @@ class InterpolationDatapoint:
         self.described_gradient = None
         self.described_hessian = None
         self.described_sums = None
+        self.described_contact_energy = 0.0
 
         self._input_keywords = {
             'im_settings': {
@@ -537,7 +539,10 @@ class InterpolationDatapoint:
         Computes g and H of the datapoint in the rows of a RowDescription from
         the Cartesian gradient and Hessian (no new QM) and stores them in
         described_p0, described_gradient, described_hessian and
-        described_sums, with described_key = row_description.key.
+        described_sums, with described_key = row_description.key. With a
+        contact energy (imcontactenergy) they are g and H of the rest, and
+        described_contact_energy is what the energy of the datapoint holds of
+        it (else 0); energy, gradient and hessian stay the QM data.
         internal_gradient, internal_hessian, the B-matrix and the internal
         coordinate values are left as they were.
 
@@ -557,6 +562,13 @@ class InterpolationDatapoint:
             'InterpolationDatapoint: the row description needs the Cartesian '
             'gradient and Hessian of the datapoint.')
 
+        # >>> msi-library (2026-12-30): the contact energy of a class library
+        gradient, hessian, contact_energy = self.gradient, self.hessian, 0.0
+        contact = getattr(row_description, 'contact_energy', None)
+        if contact is not None:
+            contact_energy, gradient, hessian = contact.rest_of(self)
+        # <<< msi-library
+
         saved = (self.use_inverse_bond_length, self.b_matrix, self.b2_matrix,
                  self.original_b_matrix, self.internal_coordinates_values)
 
@@ -570,7 +582,7 @@ class InterpolationDatapoint:
             self.compute_internal_coordinates_values()
             p0 = np.array(self.internal_coordinates_values, dtype=np.float64)
             g, h = row_description.internal_derivatives(
-                p0, self.b_matrix, self.b2_matrix, self.gradient, self.hessian)
+                p0, self.b_matrix, self.b2_matrix, gradient, hessian)
         finally:
             (self.use_inverse_bond_length, self.b_matrix, self.b2_matrix,
              self.original_b_matrix, self.internal_coordinates_values) = saved
@@ -579,6 +591,7 @@ class InterpolationDatapoint:
         self.described_gradient = g
         self.described_hessian = h
         self.described_sums = row_description.group_sums(g, h)
+        self.described_contact_energy = contact_energy
         self.described_key = row_description.key
 
     def transform_gradient_and_hessian(self):

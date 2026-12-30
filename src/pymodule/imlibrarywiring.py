@@ -55,8 +55,11 @@ The entry points set a library AND switch the wiring on, in one step:
     rule after exclude_rot_bonds), rotor_overrides ([[i, j, m], ...]),
     override (False: a database built with another library is refused),
     typing_xyz (bohr, (N, 3)), fallback_chain (S5d; None: the library's),
-    couplings_off (S5d; kinds switched off); imlibraryworkflow gives their
-    meaning.
+    couplings_off (S5d; kinds switched off), twist_energy (False; the
+    twist-energy correction), methyl_law (True; the shift and the symmetric
+    copies of CH3 groups, for a library that holds methyl_shift),
+    contact_energy (True; for a library that holds one); imlibraryworkflow
+    gives their meaning.
 
 Switching by hand: switch_on(), switch_off(), is_switched_on(),
 wiring_status(), and the context manager msi_library_wiring() (switches on,
@@ -294,7 +297,9 @@ DATAPOINT_ATTRIBUTES = ('use_inverse_bond_length', 'use_eq_bond_length',
 GENERATOR_KEYS = ('description_library', 'description_g7',
                   'description_couplings', 'description_rotor_overrides',
                   'description_library_override',
-                  'description_fallback_chain', 'description_couplings_off')
+                  'description_fallback_chain', 'description_couplings_off',
+                  'description_twist_energy', 'description_methyl_law',
+                  'description_contact_energy')
 
 _STATE = {'on': False, 'originals': {}, 'wrappers': {}, 'n_switched_on': 0,
           'switched_on_by': [], 'refused': []}
@@ -780,9 +785,11 @@ def _make_wrapper(cls_name, name, original):
                 wf.check_library_record_file(
                     os.fspath(database), after,
                     'InterpolationDriver.update_settings')
+            before = wf.wants_methyl_copies(self)
             result = original(self, *args, **kwargs)
             wf.update_library_settings(self, settings)
             wf.check_driver_settings(self)
+            wf.driver_copies(self, settings, before)
             if _has_library(self):
                 # H-1: the dict the driver hands to every datapoint it reads
                 # (read_qm_data_points) keeps the library keys the update did
@@ -1188,7 +1195,8 @@ def _library_path(library):
 
 def _settings(library, g7='scale', couplings=True, rotatable_bonds=None,
               rotor_overrides=None, override=False, typing_xyz=None,
-              fallback_chain=None, couplings_off=None):
+              fallback_chain=None, couplings_off=None, twist_energy=False,
+              methyl_law=True, contact_energy=True):
     """The normalised library settings (JSON-friendly; the key
     'description_library' a LibraryKey with a plain str value, S5d), checked:
     the file loads, the options are valid (also against the library: S5d's
@@ -1206,7 +1214,10 @@ def _settings(library, g7='scale', couplings=True, rotatable_bonds=None,
         'description_library_override': override,
         'description_typing_xyz': typing_xyz,
         'description_fallback_chain': fallback_chain,
-        'description_couplings_off': couplings_off})
+        'description_couplings_off': couplings_off,
+        'description_twist_energy': twist_energy,
+        'description_methyl_law': methyl_law,
+        'description_contact_energy': contact_energy})
     wf.check_library_options(wf.load_library(path), probe)
     out = wf.library_settings_of(probe)
     if out['description_rotatable_bonds'] is not None:
@@ -1223,7 +1234,9 @@ def _settings(library, g7='scale', couplings=True, rotatable_bonds=None,
 def msi_library_settings(library, g7='scale', couplings=True,
                          rotatable_bonds=None, rotor_overrides=None,
                          override=False, typing_xyz=None,
-                         fallback_chain=None, couplings_off=None):
+                         fallback_chain=None, couplings_off=None,
+                         twist_energy=False, methyl_law=True,
+                         contact_energy=True):
     """
     The settings of a library (a new dict of the description_* keys) for an
     interpolation settings dict or InterpolationDriver.update_settings; the
@@ -1234,7 +1247,8 @@ def msi_library_settings(library, g7='scale', couplings=True,
     :param library:
         A library file or MSIClassLibrary (loaded from its file).
     :param g7, couplings, rotatable_bonds, rotor_overrides, override,
-        typing_xyz, fallback_chain, couplings_off:
+        typing_xyz, fallback_chain, couplings_off, twist_energy, methyl_law,
+        contact_energy:
         The library options (use_msi_library).
 
     :return:
@@ -1243,7 +1257,10 @@ def msi_library_settings(library, g7='scale', couplings=True,
 
     settings = _settings(library, g7, couplings, rotatable_bonds,
                          rotor_overrides, override, typing_xyz,
-                         fallback_chain, couplings_off)
+                         fallback_chain, couplings_off, twist_energy,
+                         methyl_law, contact_energy)
+    from . import imlibraryworkflow as wf
+    wf.add_methyl_copies(settings)
     switch_on()
     return settings
 
@@ -1257,10 +1274,31 @@ def _record_probe(settings, ostream):
     return probe
 
 
+def _generator_copies(generator, wanted_before):
+    """permutation_symmetry of a generator after its library was set
+    (imlibraryworkflow.copies_after). With exclude_non_core the hydrogens are
+    not in the weights and the copies are not possible: a message."""
+
+    from . import imlibraryworkflow as wf
+
+    value = generator.permutation_symmetry
+    new = wf.copies_after(value, wf.wants_methyl_copies(generator),
+                          wanted_before)
+    if new == 'methyl' and value != new and generator.exclude_non_core:
+        generator.ostream.print_warning(
+            'MSI class library: the symmetric copies of the CH3 groups stay '
+            'off because exclude_non_core leaves their hydrogens out of the '
+            'weights; the shift of the library acts.')
+        generator.ostream.flush()
+        return value
+    return new
+
+
 def use_msi_library(target, library, g7='scale', couplings=True,
                     rotatable_bonds=None, rotor_overrides=None,
                     override=False, typing_xyz=None, fallback_chain=None,
-                    couplings_off=None):
+                    couplings_off=None, twist_energy=False, methyl_law=True,
+                    contact_energy=True):
     """
     Sets an MSI class library on a target and switches the wiring on (one
     step). Every check runs before anything is set; a refusal leaves the
@@ -1297,6 +1335,18 @@ def use_msi_library(target, library, g7='scale', couplings=True,
     :param couplings_off:
         S5d: coupling kinds switched off (default None: every kind of the
         library), e.g. ['two_rotor'] or ['pair:ab', 'pair:aa'].
+    :param twist_energy:
+        True: the twist-energy correction (default False; imtwistenergy).
+    :param methyl_law:
+        True (default): with a library that holds methyl_shift, its shift of
+        the rows at CH3 groups and the symmetric copies of these groups
+        ('none' in permutation_symmetry becomes 'methyl', another value
+        stays); for the shift without the copies set permutation_symmetry =
+        'none' after this call. False: neither.
+    :param contact_energy:
+        True (default): with a library that holds the block contact_energy,
+        the energy of the contacts between atoms that are not bonded
+        (imcontactenergy). False: without it.
 
     :return:
         The target. On a generator, driver or datapoint the attribute
@@ -1312,7 +1362,8 @@ def use_msi_library(target, library, g7='scale', couplings=True,
 
     settings = _settings(library, g7, couplings, rotatable_bonds,
                          rotor_overrides, override, typing_xyz,
-                         fallback_chain, couplings_off)
+                         fallback_chain, couplings_off, twist_energy,
+                         methyl_law, contact_energy)
     classes = _classes()
     driver_cls = classes['InterpolationDriver']
     point_cls = classes['InterpolationDatapoint']
@@ -1334,6 +1385,7 @@ def use_msi_library(target, library, g7='scale', couplings=True,
         assert_msg_critical(isinstance(known, set),
                             'IMForceFieldGenerator has no _known_attributes')
         switch_on()
+        before = wf.wants_methyl_copies(target)
         for name in names:
             value = settings[name]
             if name == 'description_library':
@@ -1342,8 +1394,13 @@ def use_msi_library(target, library, g7='scale', couplings=True,
         known.update(names)
         _FORCED_OFF.discard(target)
         _WITH_LIBRARY.add(target)
+        target.permutation_symmetry = _generator_copies(target, before)
         if getattr(target, '_system_is_set_up', False):
             wf.apply_generator_settings(target)
+            for frozen in (target.states_interpolation_settings,
+                           target.sampling_states_interpolation_settings):
+                frozen[target.roots_to_follow[0]]['permutation_symmetry'] = (
+                    target.permutation_symmetry)
             _register_generator(target)
         return target
 
@@ -1357,11 +1414,17 @@ def use_msi_library(target, library, g7='scale', couplings=True,
                 os.fspath(database), _record_probe(settings, target.ostream),
                 'use_msi_library')
         switch_on()
+        before = wf.wants_methyl_copies(target)
         wf.update_library_settings(target, settings)
         wf.update_library_settings(target.impes_coordinate, settings)
         target.impes_dict = put_library_settings(
             dict(target.impes_dict or {}), settings)
         target.row_description = None
+        if (target.impes_dict or {}).get(wf.SYMMETRY_KEY) is None:
+            target.permutation_symmetry = wf.copies_after(
+                target.permutation_symmetry, wf.wants_methyl_copies(target),
+                before)
+        target.permutations = None
         _WITH_LIBRARY.add(target)
         return target
 
@@ -1383,7 +1446,9 @@ def use_msi_library(target, library, g7='scale', couplings=True,
                                          _record_probe(settings, None),
                                          'use_msi_library')
         switch_on()
+        before = wf.wants_methyl_copies(target)
         put_library_settings(target, settings)
+        wf.add_methyl_copies(target, before)
         return target
 
     assert_msg_critical(

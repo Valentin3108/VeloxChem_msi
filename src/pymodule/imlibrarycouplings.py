@@ -72,6 +72,40 @@ angle row before any increment.
                  F_h(0) = 0 and F_h'(0) = 1 in both branches, so K: k g_r
                  beta_I beta_I^T as rotor_bond (harmonic_factor). For h = m_I
                  and t the rotor's fall-back threshold F_h is F_I.
+    rotation_shift  the rotation-shift formula, on the bond and angle rows r
+                 next to the rotor bond (Assignment.rotation_entries):
+                     Delta_r = -[s(phi0 + dtau) - s(phi0) - s'(phi0) F_I]
+                     s(phi)  = a1 side cos(phi) + a2 cos(2 phi)
+                 s is how the relaxed value of the row follows the torsion
+                 phi of the rotor's reference row (side = +1 or -1: the row's
+                 own torsion is phi or phi + pi; 0: a1 does not act). The
+                 row's reading is corrected by minus the shift since the
+                 datapoint; the part linear in F_I is left out, because the
+                 datapoint's Hessian holds it. Delta(0) = 0 and Delta'(0) =
+                 s'(phi0) (F_I'(0) - 1) = 0, for a datapoint at any phi0.
+                 K: k g_r beta_I beta_I^T with k = Delta''(0) =
+                 -[s''(phi0) - s'(phi0) F_I''(0)] (rotation_curvature).
+                 Its sign follows phi0: with a2 alone k = 4 a2 at a planar
+                 and -4 a2 at a perpendicular datapoint, and Delta = 0 for
+                 every dtau where F_I is rotor_qm with m = 2 (there cos 2 phi
+                 is linear in F_I). rotor_bond, rotor_angle and rotor_shift
+                 are its first term (k/2) F^2 with a k that does not follow
+                 phi0 this way; a library holds it in place of them.
+    methyl_shift the same formula for the rows at a rotating CH3 group
+                 (Assignment.methyl_entries), whose rotor has three
+                 substituents at one end:
+                     s(phi) = sum_t [c1 cos(phi_t) + c2 cos(2 phi_t)
+                                     + c3 cos(3 phi_t)]
+                 over the torsions t of the row about the bond C-X that end
+                 at the atoms Y of the entry's type; phi_t = phi + theta_t
+                 with an ideal offset theta_t, thus
+                     s(phi) = sum_k A_k cos(k phi) + B_k sin(k phi),
+                     A_k = c_k sum_t cos(k theta_t),
+                     B_k = -c_k sum_t sin(k theta_t)   (torsion_series).
+                 Delta, its slope and K as for rotation_shift. The shift of a
+                 row is the sum of its entries (one per type of Y); a turn of
+                 the group by 120 deg with its hydrogens relabelled changes
+                 nothing.
     pair         Delta_a = kappa(a|b) u_a u_b on the target row a (partner b;
                  relations bb, ab, ba, aa).  K: g_a kappa (b_a b_b^T +
                  b_b b_a^T)
@@ -89,11 +123,16 @@ the closed list, evaluated at each datapoint's p0:
     cos_h_feature      c1 cos(h phi0_a) x               (rotor_shift; x the
                                                          row feature of the
                                                          entry, hd_lo_b)
+    cos_series         -[s''(phi0) - s'(phi0) F_I''(0)] (rotation_shift; its
+                                                         strength is only the
+                                                         curvature at dtau = 0)
+    cos_series_3       the same                         (methyl_shift)
 
 The strength of rotor_shift is even in phi0 (constant, cos_h_feature), as the
 parity of a bond row asks (junction_i5 docstring section 4): the model of a
 planar datapoint stays even and mirror-image datapoints keep mirror-image
-models.
+models. The same holds for rotation_shift: s is even in phi and F_I odd under
+(phi0, dtau) -> (-phi0, -dtau), so Delta is even.
 
 These are the forms of the study's msi_family.coupled and coupled_s2f
 (CouplingTerm, S2FCouplingTerm, S2FRowDescription), written as closed forms:
@@ -121,6 +160,10 @@ threshold t of the rotor's fall-back:
                  s in [t, 1], with u = tan(asin(s)/2) and sup_dtau F = 1/(m u),
                  at s = t, s = 1 and the real roots in (u_t, 1) of
                  c1 u^4 + 3 c2 u^3 + 2 c1 u^2 + c2 u + c1 = 0 (closed form)
+    rotation_shift  the maximum of |Delta| over a grid of phi0 and dtau (1
+                 deg, with the edges of the window; rotation_shift_sup)
+    methyl_shift the same over the full turn of phi0 (its sine terms are not
+                 even in phi0; torsion_series_sup), per entry
     pair         |kappa| w_a w_b <= 0.5 w_a (no torsion; a law is evaluated at
                  the bond and angle values of the geometry of the assignment)
 
@@ -134,6 +177,7 @@ changing any strength.
 Units: bohr, radian, hartree. No QM anywhere in this module.
 """
 
+import functools
 import hashlib
 import json
 import math
@@ -143,9 +187,10 @@ import numpy as np
 from .errorhandler import assert_msg_critical
 
 COUPLING_LAW_FORMS = ('constant', 'linear_abs_sin', 'linear_in_ring_p0',
-                      'power_p0', 'cos_h_feature')
+                      'power_p0', 'cos_h_feature', 'cos_series',
+                      'cos_series_3')
 ROTOR_COUPLING_KINDS = ('two_rotor', 'rotor_angle', 'rotor_bond',
-                        'rotor_shift')
+                        'rotor_shift', 'rotation_shift', 'methyl_shift')
 TWO_ROTOR_MODES = ('off', 'sin', 'cos')
 G7_MODES = ('scale', 'record')
 G7_SLACK = 1.0e-9              # relative slack (a constant at its bound passes)
@@ -405,6 +450,178 @@ def shift_law_sup(form, constants, features, h, window):
     return scale * outside, min(t, 1.0)
 
 
+# ------------------------------------------------------------------ rotation shift
+
+def rotation_series(phi, a, b):
+    """
+    (s, s', s'') of the shift s(phi) = a cos(phi) + b cos(2 phi) of a row
+    along the rotation (a = a1 side, b = a2; bohr or radian). Numbers.
+    """
+
+    c1, s1 = math.cos(phi), math.sin(phi)
+    c2, s2 = math.cos(2.0 * phi), math.sin(2.0 * phi)
+    return (a * c1 + b * c2, -a * s1 - 2.0 * b * s2,
+            -a * c1 - 4.0 * b * c2)
+
+
+def rotation_shift(dtau, phi0, a, b, f, df):
+    """
+    (Delta, dDelta/ddtau) of the rotation-shift formula
+
+        Delta = -[s(phi0 + dtau) - s(phi0) - s'(phi0) F(dtau)]
+
+    at the collective rotation dtau from the datapoint angle phi0.
+
+    :param a, b:
+        The amplitudes of cos(phi) and cos(2 phi) (rotation_series).
+    :param f, df:
+        F(dtau) and F'(dtau) of the rotor group at the datapoint (the form
+        its rows are displaced with; F(0) = 0, F'(0) = 1).
+    """
+
+    s0, ds0, _ = rotation_series(phi0, a, b)
+    s, ds, _ = rotation_series(phi0 + dtau, a, b)
+    return -(s - s0 - ds0 * f), -(ds - ds0 * df)
+
+
+def rotation_curvature(phi0, a, b, ddf0):
+    """
+    Delta''(0) = -[s''(phi0) - s'(phi0) F''(0)] of the rotation-shift
+    formula, with ddf0 = F''(0) of the rotor form at the datapoint.
+    """
+
+    _, ds0, dds0 = rotation_series(phi0, a, b)
+    return -(dds0 - ds0 * ddf0)
+
+
+@functools.lru_cache(maxsize=4096)
+def rotation_shift_sup(a, b, m, family, fallback, threshold):
+    """
+    (max |Delta| over phi0 and dtau, the phi0 where it is reached) of a
+    rotation_shift entry on a grid of 1 deg in both, phi0 in [0, pi]
+    (|Delta| is even under (phi0, dtau) -> (-phi0, -dtau)) with the edges of
+    the rotor's window added on both sides; inf for rotor_qm without a
+    fall-back.
+    """
+
+    if a == 0.0 and b == 0.0:
+        return 0.0, None
+    if family == 'rotor_qm' and (fallback is None or not threshold > 0.0):
+        return math.inf, None
+    phi0 = np.linspace(0.0, math.pi, 181)
+    if fallback is not None and threshold <= 1.0:
+        edge = math.asin(threshold)
+        edges = [(sign * edge + n * math.pi) / m + shift
+                 for n in range(m + 1) for sign in (1.0, -1.0)
+                 for shift in (-1.0e-9, 1.0e-9)]
+        phi0 = np.concatenate([phi0, [e for e in edges
+                                      if 0.0 <= e <= math.pi]])
+    phi0 = phi0[:, None]
+    dtau = np.linspace(-math.pi, math.pi, 361)[None, :]
+    sine = np.sin(m * phi0)
+    qm = np.full(phi0.shape, family == 'rotor_qm')
+    if fallback is not None:
+        qm = np.where(np.abs(sine) < threshold, fallback == 'rotor_qm', qm)
+    f = np.where(qm, (np.cos(m * phi0) - np.cos(m * (phi0 + dtau))) /
+                 (m * np.where(qm, sine, 1.0)),
+                 2.0 * np.sin(0.5 * m * dtau) / m)
+    phi = phi0 + dtau
+    delta = np.abs(a * (np.cos(phi) - np.cos(phi0)) +
+                   b * (np.cos(2.0 * phi) - np.cos(2.0 * phi0)) +
+                   (a * np.sin(phi0) + 2.0 * b * np.sin(2.0 * phi0)) * f)
+    i = int(np.argmax(delta.max(axis=1)))
+    return float(delta.max()), float(phi0[i, 0])
+
+
+# ------------------------------------------------------------------ CH3 groups
+
+_ORDERS = np.arange(1.0, 4.0)
+
+
+def torsion_series(phi, cosines, sines):
+    """
+    (s, s', s'') of s(phi) = sum_k A_k cos(k phi) + B_k sin(k phi), k = 1 to
+    3, with A = cosines and B = sines, (3,) or (rows, 3): numbers or one value
+    per row.
+    """
+
+    c, s = np.cos(_ORDERS * phi), np.sin(_ORDERS * phi)
+    k2 = _ORDERS * _ORDERS
+    return (cosines @ c + sines @ s,
+            sines @ (_ORDERS * c) - cosines @ (_ORDERS * s),
+            -(cosines @ (k2 * c)) - sines @ (k2 * s))
+
+
+def torsion_shift(dtau, phi0, cosines, sines, f, df):
+    """(Delta, dDelta/ddtau) of the shift formula (rotation_shift) with
+    torsion_series."""
+
+    s0, ds0, _ = torsion_series(phi0, cosines, sines)
+    s, ds, _ = torsion_series(phi0 + dtau, cosines, sines)
+    return -(s - s0 - ds0 * f), -(ds - ds0 * df)
+
+
+def torsion_curvature(phi0, cosines, sines, ddf0):
+    """Delta''(0) = -[s''(phi0) - s'(phi0) F''(0)] with torsion_series."""
+
+    _, ds0, dds0 = torsion_series(phi0, cosines, sines)
+    return -(dds0 - ds0 * ddf0)
+
+
+def methyl_amplitudes(constants, features):
+    """(A, B) of a methyl_shift entry: A_k = c_k cos_k, B_k = -c_k sin_k
+    (Assignment.methyl_entries)."""
+
+    c = [float(constants[f'c{k}']) for k in (1, 2, 3)]
+    return (np.array([x * float(features[f'cos{k}'])
+                      for k, x in zip((1, 2, 3), c)]),
+            np.array([-x * float(features[f'sin{k}'])
+                      for k, x in zip((1, 2, 3), c)]))
+
+
+@functools.lru_cache(maxsize=16)
+def _series_grid(m, family, fallback, threshold):
+    """(phi0, the six functions of (phi0, dtau) whose sum with the weights
+    (A, B) is -Delta) on a grid of 1 deg, phi0 over the full turn with the
+    edges of the rotor's window on both sides."""
+
+    phi0 = np.linspace(-math.pi, math.pi, 361)
+    if fallback is not None and threshold <= 1.0:
+        edge = math.asin(threshold)
+        phi0 = np.concatenate([phi0, [
+            (sign * edge + n * math.pi) / m + shift for n in range(-m, m)
+            for sign in (1.0, -1.0) for shift in (-1.0e-9, 1.0e-9)]])
+    start = phi0[:, None]
+    dtau = np.linspace(-math.pi, math.pi, 361)[None, :]
+    sine = np.sin(m * start)
+    qm = np.full(start.shape, family == 'rotor_qm')
+    if fallback is not None:
+        qm = np.where(np.abs(sine) < threshold, fallback == 'rotor_qm', qm)
+    f = np.where(qm, (np.cos(m * start) - np.cos(m * (start + dtau))) /
+                 (m * np.where(qm, sine, 1.0)),
+                 2.0 * np.sin(0.5 * m * dtau) / m)
+    parts = [np.cos(k * (start + dtau)) - np.cos(k * start) +
+             k * np.sin(k * start) * f for k in _ORDERS]
+    parts += [np.sin(k * (start + dtau)) - np.sin(k * start) -
+              k * np.cos(k * start) * f for k in _ORDERS]
+    return phi0, np.array(parts)
+
+
+def torsion_series_sup(cosines, sines, m, family, fallback, threshold):
+    """(max |Delta| over phi0 and dtau, the phi0 where it is reached) of a
+    methyl_shift entry (_series_grid); inf for rotor_qm without a fall-back."""
+
+    weights = np.concatenate([cosines, sines])
+    if not weights.any():
+        return 0.0, None
+    if family == 'rotor_qm' and (fallback is None or not threshold > 0.0):
+        return math.inf, None
+    phi0, parts = _series_grid(m, family, fallback, threshold)
+    delta = np.abs(np.tensordot(weights, parts, 1))
+    i = int(np.argmax(delta.max(axis=1)))
+    return float(delta.max()), float(phi0[i])
+
+
 # ------------------------------------------------------------------ G7
 
 def entry_label(entry):
@@ -427,6 +644,14 @@ def entry_label(entry):
         return (f"rotor_shift:{bond(entry['rotor'])}|" +
                 '-'.join(str(int(a)) for a in entry['row']) +
                 f"|h{int(entry['harmonic'])}")
+    if kind == 'rotation_shift':
+        return (f"rotation_shift:{bond(entry['rotor'])}|" +
+                '-'.join(str(int(a)) for a in entry['row']))
+    if kind == 'methyl_shift':
+        # one entry per CH3 group, row and angle class of its context
+        return (f"methyl_shift:{int(entry['carbon'])}|" +
+                '-'.join(str(int(a)) for a in entry['row']) + '|' +
+                entry['context'].split(':', 2)[2])
     atoms_a, atoms_b = entry['rows']
     return (f"pair:{entry['relation']}:" +
             '-'.join(str(int(a)) for a in atoms_a) + '|' +
@@ -536,6 +761,21 @@ def worst_case_g7(entries, rotors, row_kinds, p_ref, guards, mode='scale'):
                 info['where'] = {'abs_sin_h_phi0': s,
                                  'phi0': (None if s is None else
                                           math.asin(min(1.0, s)) / h)}
+        elif kind == 'rotation_shift':
+            m, family, fallback, threshold = rotor_of(entry['rotor'])
+            info['row_kind'] = 'bond' if len(entry['row']) == 2 else 'angle'
+            info['method'] = 'grid'
+            value, phi0 = rotation_shift_sup(
+                constants['a1'] * float(entry['features']['side']),
+                constants['a2'], m, family, fallback, threshold)
+            info['where'] = {'phi0': phi0}
+        elif kind == 'methyl_shift':
+            info['row_kind'] = 'bond' if len(entry['row']) == 2 else 'angle'
+            info['method'] = 'grid'
+            value, phi0 = torsion_series_sup(
+                *methyl_amplitudes(constants, entry['features']),
+                *rotor_of(entry['rotor']))
+            info['where'] = {'phi0': phi0}
         else:
             a, b = (int(r) for r in entry['row_indices'])
             kind_a, kind_b = row_kinds[a], row_kinds[b]
@@ -690,6 +930,35 @@ class CouplingTerm:
                 f'(0, 1] ({self.harmonic}, {self.window})')
             if self.form == 'cos_h_feature':
                 self.x = _shift_x(self.features)
+        elif self.kind == 'rotation_shift':
+            # the rotation-shift formula: a bond or angle row next to the
+            # rotor bond (Assignment.rotation_entries)
+            assert_msg_critical(
+                self.form == 'cos_series',
+                f'coupling: rotation_shift has the form cos_series, not '
+                f'{self.form}')
+            rotor = {int(a) for a in entry['rotor']}
+            row = [int(a) for a in entry['row']]
+            assert_msg_critical(
+                (len(row) == 2 and rotor & set(row)) or
+                (len(row) == 3 and row[1] in rotor),
+                f'coupling: rotation_shift row {row} is not next to the '
+                f'rotor bond {sorted(rotor)}')
+            self.rotors = (rotor_index(entry['rotor']),)
+            self.row = (bond_row(row) if len(row) == 2 else angle_row(row))
+            self.a = self.constants['a1'] * self.features['side']
+            self.b = self.constants['a2']
+        elif self.kind == 'methyl_shift':
+            # a bond or angle row at a CH3 group (Assignment.methyl_entries)
+            assert_msg_critical(
+                self.form == 'cos_series_3',
+                f'coupling: methyl_shift has the form cos_series_3, not '
+                f'{self.form}')
+            row = [int(a) for a in entry['row']]
+            self.rotors = (rotor_index(entry['rotor']),)
+            self.row = (bond_row(row) if len(row) == 2 else angle_row(row))
+            self.cosines, self.sines = methyl_amplitudes(self.constants,
+                                                         self.features)
         else:
             self.target, self.partner = (int(r) for r in entry['row_indices'])
         assert_msg_critical(self.form in COUPLING_LAW_FORMS,
@@ -709,6 +978,25 @@ class CouplingTerm:
         if self.kind == 'rotor_shift':
             out.update(harmonic=self.harmonic, window=self.window)
         return out
+
+
+class MethylTerms:
+    """The methyl_shift entries of one rotor group summed per row: rows
+    (R,), cosines and sines (R, 3) of torsion_series."""
+
+    kind = 'methyl_shift'
+    form = 'cos_series_3'
+    mode = 'off'
+
+    def __init__(self, rotor, terms):
+        self.rotors = (rotor,)
+        self.rows = np.array(sorted({t.row for t in terms}), dtype=int)
+        place = {int(r): n for n, r in enumerate(self.rows)}
+        self.cosines = np.zeros((len(self.rows), 3))
+        self.sines = np.zeros((len(self.rows), 3))
+        for t in terms:
+            self.cosines[place[t.row]] += t.cosines
+            self.sines[place[t.row]] += t.sines
 
 
 class CouplingTerms:
@@ -773,7 +1061,27 @@ class CouplingTerms:
                     t.harmonic % m == 0,
                     f'coupling: {t.label}: the harmonic {t.harmonic} is not '
                     f'a multiple of the rotor\'s periodicity {m}')
-        self.rotor_terms = [t for t in self.terms if t.kind != 'pair']
+            elif t.kind == 'rotation_shift':
+                m = int(self.rotors[t.rotors[0]].m)
+                assert_msg_critical(
+                    m in (1, 2),
+                    f'coupling: {t.label}: the rotation shift needs a rotor '
+                    f'with the periodicity 1 or 2, not {m}')
+            elif t.kind == 'methyl_shift':
+                m = int(self.rotors[t.rotors[0]].m)
+                assert_msg_critical(
+                    m % 3 == 0,
+                    f'coupling: {t.label}: the methyl shift needs a rotor '
+                    f'with a multiple of 3 as periodicity, not {m}')
+        self.rotor_terms = [t for t in self.terms
+                            if t.kind not in ('pair', 'methyl_shift')]
+        by_rotor = {}
+        for t in self.terms:
+            if (t.kind == 'methyl_shift' and
+                    (t.cosines.any() or t.sines.any())):
+                by_rotor.setdefault(t.rotors[0], []).append(t)
+        self.rotor_terms += [MethylTerms(i, terms)
+                             for i, terms in sorted(by_rotor.items())]
         pairs = [t for t in self.terms if t.kind == 'pair']
         self.n_pairs = len(pairs)
         self.pair_target = np.array([t.target for t in pairs], dtype=int)
@@ -813,15 +1121,38 @@ class CouplingTerms:
         rotor = self.rotors[i]
         return bool(rotor.uses_fallback(float(p0[rotor.reference_row])))
 
+    def _rotor_second(self, i, p0):
+        """F''(0) of rotor group i at the datapoint p0
+        (imlibraryrowdescription.rotor_curvature)."""
+
+        rotor = self.rotors[i]
+        phi0 = float(p0[rotor.reference_row])
+        if rotor.form(phi0) != 'rotor_qm':
+            return 0.0
+        return (rotor.m * math.cos(rotor.m * phi0) /
+                math.sin(rotor.m * phi0))
+
     def term_strength(self, term, p0):
         """
         (k at the datapoint p0, False) or (None, True) where the term is off
-        (two-rotor option 'off' with a rotor inside its window).
+        (two-rotor option 'off' with a rotor inside its window). For
+        rotation_shift k is Delta''(0) (rotation_curvature), for
+        methyl_shift too (one value per row for MethylTerms).
         """
 
         if term.kind == 'two_rotor' and term.mode == 'off' and any(
                 self._inside(i, p0) for i in term.rotors):
             return None, True
+        if term.kind == 'rotation_shift':
+            i = term.rotors[0]
+            return rotation_curvature(
+                float(p0[self.rotors[i].reference_row]), term.a, term.b,
+                self._rotor_second(i, p0)), False
+        if term.kind == 'methyl_shift':
+            i = term.rotors[0]
+            return torsion_curvature(
+                float(p0[self.rotors[i].reference_row]), term.cosines,
+                term.sines, self._rotor_second(i, p0)), False
         if term.form == 'constant':
             return term.constants['k'], False
         if term.kind in ('rotor_angle', 'rotor_bond'):
@@ -840,10 +1171,22 @@ class CouplingTerms:
 
     def strengths(self, p0):
         """[(term, k)] of the rotor terms that act at the datapoint (off
-        terms and terms with k = 0 left out, as the study's skip_zero)."""
+        terms and terms with k = 0 left out, as the study's skip_zero; a
+        rotation_shift term is left out only if both amplitudes are 0: its
+        increment does not vanish with its curvature k at dtau = 0; the
+        methyl_shift entries of a rotor are one MethylTerms with k per
+        row)."""
 
         out = []
         for term in self.rotor_terms:
+            if term.kind == 'rotation_shift':
+                if term.a == 0.0 and term.b == 0.0:
+                    continue
+                out.append((term, self.term_strength(term, p0)[0]))
+                continue
+            if term.kind == 'methyl_shift':
+                out.append((term, self.term_strength(term, p0)[0]))
+                continue
             k, off = self.term_strength(term, p0)
             if off or k == 0.0:
                 continue
@@ -919,6 +1262,9 @@ class CouplingTerms:
                     (g[self.rotors[j].rows].sum() if to_j else 0.0))
                 bi, bj = beta_of(i), beta_of(j)
                 matrix += c * (np.outer(bi, bj) + np.outer(bj, bi))
+            elif term.kind == 'methyl_shift':
+                bi = beta_of(term.rotors[0])
+                matrix += float(k @ g[term.rows]) * np.outer(bi, bi)
             else:
                 bi = beta_of(term.rotors[0])
                 matrix += (k * g[term.row]) * np.outer(bi, bi)
@@ -967,7 +1313,8 @@ class CouplingTerms:
 
         :return:
             (Delta (R,), [(target rows, {rotor index: dDelta/ddtau})], K u
-            (or None), K (or None)).
+            (or None), K (or None)). dDelta/ddtau is one number for all
+            target rows, or for methyl_shift one per target row.
         """
 
         strengths = self.strengths(p0) if strengths is None else strengths
@@ -989,6 +1336,22 @@ class CouplingTerms:
                                         term.harmonic, term.window)
                 inc[term.row] += 0.5 * k * f * f
                 derivatives.append((np.array([term.row]), {i: k * f * df}))
+            elif term.kind == 'rotation_shift':
+                i = term.rotors[0]
+                dtau, f, df = states[i]
+                value, slope = rotation_shift(
+                    dtau, float(p0[self.rotors[i].reference_row]), term.a,
+                    term.b, f, df)
+                inc[term.row] += value
+                derivatives.append((np.array([term.row]), {i: slope}))
+            elif term.kind == 'methyl_shift':
+                i = term.rotors[0]
+                dtau, f, df = states[i]
+                value, slope = torsion_shift(
+                    dtau, float(p0[self.rotors[i].reference_row]),
+                    term.cosines, term.sines, f, df)
+                inc[term.rows] += value
+                derivatives.append((term.rows, {i: slope}))
             else:
                 i = term.rotors[0]
                 _, f, df = states[i]

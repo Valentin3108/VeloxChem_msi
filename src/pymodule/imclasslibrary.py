@@ -75,6 +75,56 @@ without the kind is read as before; a reader without the kind refuses a file
 that holds it (unknown coupling kind), so the schema stays
 msi-class-library/1.
 
+The rotation-shift kind rotation_shift (imlibrarycouplings): the shift
+-[s(phi0 + dtau) - s(phi0) - s'(phi0) F(dtau)] of the bond and angle rows next
+to a rotor bond, with s(phi) = a1 side cos(phi) + a2 cos(2 phi) (the form
+'cos_series', a1 and a2 in bohr or radian; side the row feature of the entry,
+imclassassignment.Assignment.rotation_entries). Contexts
+rotation_shift:<role>:<bond class of the rotor>|<class of the row>, role axis,
+bond, angle or opposite; status 'constant' only; an unseen context gets
+a1 = a2 = 0. It is the full form of what rotor_bond, rotor_angle and
+rotor_shift approximate by (k/2) F^2, so a library holds it in place of them
+(resolve warns if it holds both).
+
+The methyl kind methyl_shift: the same formula for the bond and angle rows at a
+rotating CH3 group (imclassassignment.Assignment.methyl_entries), with s(phi) =
+the sum over the torsions phi_t of the row of c1 cos(phi_t) + c2 cos(2 phi_t) +
+c3 cos(3 phi_t) (the form 'cos_series_3', bohr or radian). Contexts
+methyl_shift:<role>:<angle class C-X-Y> (C the methyl carbon, X its neighbour, Y
+a further neighbour of X), roles CH, XCH, HCH, CX, XY, CXY, YXY; status
+'constant' only, no parent values. A CH3 group gets the shift only if the
+library holds every context of its rows; else none of its rows gets one
+(resolve lists every group in 'methyl_groups' and warns). A library should hold
+an angle class only if at least three molecules of its fit have it. With this
+kind the driver also sums over the symmetric copies of the CH3 groups
+(permutation_symmetry 'methyl') unless description_methyl_law is False
+(imlibraryworkflow).
+
+Twist energy (optional block 'twist_energy', imtwistenergy; read only with the
+setting description_twist_energy): the starting guess of the coefficients a_k
+of the energy sum_k a_k cos(k phi) along the twist phi of a rotor,
+
+    {'unit': 'kcal/mol', 'contexts': {'<bond class of the rotor, merged>|
+     crowding:<n>': {'support': <molecules>, 'terms': {'<k>': {...}}}}}
+
+with 'mean' and 'width' (the normal prior) per k. For an odd k the mean holds
+for side = +1 (its sign follows side); 'width_no_side' is the width around 0
+for a rotor with side = 0. A context the block does not hold has no guess
+(lookup_twist_energy). A file without the block is read as before; a reader
+without it refuses a file that holds it (unknown field).
+
+Contact energy (optional block 'contact_energy', imcontactenergy; not used with
+the setting description_contact_energy False): the push and the attraction of
+two atoms at least 'min_bonds' bonds apart,
+
+    {'unit': 'kcal/mol, angstrom', 'form': 'A*exp(-b*d) - C/(d**6 + d0**6)',
+     'min_bonds': 4, 'bonded_to': {'H': ['C']}, 'two_fold_rotors': true,
+     'pairs': {'C-H': {'A': ..., 'b': ..., 'C': ..., 'd0': ...}}}
+
+It is taken off the datapoints when they are described and added at the
+geometry. Pairs of other elements get none. A reader without the block refuses a
+file that holds it.
+
 Members: a molecule of the fit keeps its fitted rotor entries. It is
 recognised by the rule ordered_graph_stereo (imclassassignment): the ordered
 bond graph and the stereo SMILES must equal the stored identity; the name is
@@ -138,10 +188,13 @@ from pathlib import Path
 
 from .errorhandler import assert_msg_critical
 from .outputstream import OutputStream
+from .imcontactenergy import (BLOCK as CONTACT_BLOCK, ContactEnergy,
+                              block_problems, report_text)
 from .imclassassignment import (Assignment, assign_classes, class_key,
                                 canonical_json, drop_rule_on, RELATIONS,
                                 ROTOR_KINDS, JUNCTION_KINDS,
-                                SHIFT_ROW_FEATURES)
+                                SHIFT_ROW_FEATURES, ROTATION_KINDS,
+                                ROTATION_ROLES, METHYL_KINDS, METHYL_ROLES)
 
 SCHEMA = 'msi-class-library/1'
 KINDS = ('bond', 'angle', 'proper', 'improper')
@@ -183,6 +236,13 @@ LAW_FORMS = {
     'cos_h_feature': {'constants': ['c1'],
                       'class_features': list(SHIFT_ROW_FEATURES),
                       'kinds': ['rotor_shift']},
+    # the rotation shift: s(phi) = a1 side cos(phi) + a2 cos(2 phi)
+    'cos_series': {'constants': ['a1', 'a2'], 'class_features': [],
+                   'kinds': ['rotation_shift']},
+    # the methyl shift: f(phi) = c1 cos(phi) + c2 cos(2 phi) + c3 cos(3 phi)
+    # per torsion
+    'cos_series_3': {'constants': ['c1', 'c2', 'c3'], 'class_features': [],
+                     'kinds': ['methyl_shift']},
     'linear_abs_sin': {'constants': ['c1', 'c2'], 'class_features': [],
                        'kinds': ['rotor_angle', 'rotor_bond']},
     'linear_in_ring_p0': {'constants': ['c1', 'c2'],
@@ -194,11 +254,13 @@ LAW_FORMS = {
 }
 CHAIN_LINKS = ('specific', 'merged', 'parent', 'R')
 SCHEMES = ('gaff', 'merged')
-COUPLING_KINDS = (ROTOR_KINDS + JUNCTION_KINDS +
+COUPLING_KINDS = (ROTOR_KINDS + JUNCTION_KINDS + ROTATION_KINDS + METHYL_KINDS +
                   tuple(f'pair:{r}' for r in RELATIONS))
 # the fields of a rotor_shift block besides status, contexts, unseen | law:
 # the harmonic h of every entry and the window t of its rotor form F_h
 SHIFT_FIELDS = ('harmonic', 'window')
+# the kinds that rotation_shift replaces (both together count a shift twice)
+ROTATION_REPLACES = ('rotor_bond', 'rotor_angle', 'rotor_shift')
 TWO_ROTOR_FALLBACK = ('off', 'sin', 'cos')
 STATUSES = ('constant', 'law')
 MEMBER_RULES = ('ordered_graph_stereo',)
@@ -218,6 +280,9 @@ UNDIRECTED_HEADS = ('two_rotor',)
 HEADS = {'two_rotor': ('two_rotor_cos', 'two_rotor'),
          'rotor_angle': ('rotor_angle',), 'rotor_bond': ('rotor_bond',),
          'rotor_shift': ('rotor_shift',),
+         'rotation_shift': tuple(f'rotation_shift:{r}'
+                                 for r in ROTATION_ROLES),
+         'methyl_shift': tuple(f'methyl_shift:{r}' for r in METHYL_ROLES),
          **{f'pair:{r}': (f'pair:{r}',) for r in RELATIONS}}
 LAW_PREFIX = 'law:'
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
@@ -229,6 +294,10 @@ TOP_FIELDS = {'schema': str, 'library_id': str, 'status': str,
               'parents': dict, 'class_features': dict, 'rotors': dict,
               'members': dict, 'couplings': dict, 'guards': dict,
               'support': dict}
+# fields a library may leave out
+OPTIONAL_FIELDS = {'twist_energy': dict, CONTACT_BLOCK: dict}
+TWIST_UNIT = 'kcal/mol'
+TWIST_VALUES = ('mean', 'width', 'width_no_side')
 THETA_FIELDS = {'file': str, 'sha256': str, 'theta_id': str,
                 'description_sha256': str, 'schema_version': int,
                 'arm': (str, type(None)), 'prior': (dict, type(None)),
@@ -309,6 +378,17 @@ def split_context(context):
         if len(parts) != 3 or parts[1] not in RELATIONS:
             raise LibraryError(f"'{context}' is not a pair context")
         head, body = f'pair:{parts[1]}', parts[2]
+    elif text.startswith('rotation_shift:'):
+        parts = text.split(':', 2)
+        if len(parts) != 3 or parts[1] not in ROTATION_ROLES:
+            raise LibraryError(f"'{context}' is not a rotation_shift context")
+        head, body = f'rotation_shift:{parts[1]}', parts[2]
+    elif text.startswith('methyl_shift:'):
+        parts = text.split(':', 2)
+        if (len(parts) != 3 or parts[1] not in METHYL_ROLES or
+                split_class_key(parts[2])[0] != 'angle'):
+            raise LibraryError(f"'{context}' is not a methyl_shift context")
+        return f'methyl_shift:{parts[1]}', [parts[2]], True
     else:
         head, _, body = text.partition(':')
         if head not in ROTOR_HEADS:
@@ -487,7 +567,10 @@ def library_problems(library):
             p.add('$', f'missing field {key}')
         elif not isinstance(library[key], kind):
             p.add(f'$.{key}', f'must be a {kind.__name__}')
-    unknown = sorted(set(library) - set(TOP_FIELDS))
+    for key, kind in OPTIONAL_FIELDS.items():
+        if key in library and not isinstance(library[key], kind):
+            p.add(f'$.{key}', f'must be a {kind.__name__}')
+    unknown = sorted(set(library) - set(TOP_FIELDS) - set(OPTIONAL_FIELDS))
     if unknown:
         p.add('$', f'unknown fields {unknown}')
     if p:
@@ -617,6 +700,10 @@ def library_problems(library):
                     if not _number(rotor['log_weight']):
                         p.add(w, 'log_weight is not a finite number')
     _coupling_problems(p, library['couplings'], scheme)
+    if 'twist_energy' in library:
+        _twist_problems(p, library['twist_energy'])
+    if CONTACT_BLOCK in library:
+        block_problems(p, library[CONTACT_BLOCK], _number)
     p.fields('$.guards', library['guards'], GUARDS)
     for where, value in _walk_floats(library):
         if not math.isfinite(value):
@@ -640,6 +727,51 @@ def _rotor_form(p, where, item):
         p.add(where, f'deviation must be one of {DEVIATIONS}')
     if not isinstance(item['unwrap'], bool):
         p.add(where, 'unwrap must be true or false')
+
+
+def twist_context(bond_class, crowding):
+    """The context of the block 'twist_energy' for a rotor: the merged class
+    of its bond row and its crowding (imtwistenergy.rotor_records)."""
+
+    return f'{merged_key(bond_class)}|crowding:{int(crowding)}'
+
+
+def _twist_problems(p, block):
+    if not p.fields('$.twist_energy', block, ('unit', 'contexts')):
+        return
+    if block['unit'] != TWIST_UNIT:
+        p.add('$.twist_energy.unit', f"must be '{TWIST_UNIT}'")
+    if not isinstance(block['contexts'], dict):
+        p.add('$.twist_energy.contexts', 'must be a dict')
+        return
+    for context, item in block['contexts'].items():
+        where = f'$.twist_energy.contexts.{context}'
+        key, _, crowding = str(context).partition('|crowding:')
+        kind = p.class_key(where, key, 'merged')
+        if kind not in (None, 'bond') or not crowding.isdigit():
+            p.add(where, "a context is '<bond class>|crowding:<number>'")
+        if not p.fields(where, item, ('support', 'terms')):
+            continue
+        if not (isinstance(item['support'], int) and item['support'] >= 1):
+            p.add(where, 'support must be an integer >= 1')
+        if not isinstance(item['terms'], dict):
+            p.add(where, 'terms must be a dict')
+            continue
+        for k, value in item['terms'].items():
+            here = f'{where}.terms.{k}'
+            if not (str(k).isdigit() and int(k) >= 1):
+                p.add(here, 'k must be a positive integer')
+                continue
+            if not p.fields(here, value, (), TWIST_VALUES):
+                continue
+            if ('mean' in value) != ('width' in value):
+                p.add(here, "'mean' and 'width' belong together")
+            if 'width_no_side' in value and int(k) % 2 == 0:
+                p.add(here, "'width_no_side' is for an odd k")
+            for name, number in value.items():
+                if not _number(number) or (name != 'mean' and number <= 0.0):
+                    p.add(here, f'{name} must be a finite number'
+                          + ('' if name == 'mean' else ' above 0'))
 
 
 def _coupling_problems(p, block, scheme):
@@ -674,6 +806,9 @@ def _coupling_problems(p, block, scheme):
                   f'{TWO_ROTOR_FALLBACK}')
         if kind == 'rotor_shift':
             _shift_problems(p, where, item)
+        if kind in ROTATION_KINDS + METHYL_KINDS and status != 'constant':
+            p.add(where, f"{kind} holds constants per context (status "
+                  "'constant')")
         if status == 'constant':
             if item['unseen'] != 0.0:
                 p.add(where, 'format v1: an unseen context gets 0')
@@ -1073,6 +1208,17 @@ class MSIClassLibrary:
                     'constants': {k: float(v)
                                   for k, v in model['constants'].items()},
                     'support': int(model['support'])}
+        if kind in ROTATION_KINDS:
+            # no parent value: a shift belongs to its own rotor and row class
+            return {'source': 'unseen', 'served_by': None,
+                    'form': 'cos_series',
+                    'constants': {'a1': float(item['unseen']),
+                                  'a2': float(item['unseen'])}}
+        if kind in METHYL_KINDS:
+            return {'source': 'unseen', 'served_by': None,
+                    'form': 'cos_series_3',
+                    'constants': {k: float(item['unseen'])
+                                  for k in ('c1', 'c2', 'c3')}}
         if 'parent' in self.chain:
             group = parent_group(context, self.scheme)
             parent = self.parent_values().get(group)
@@ -1084,6 +1230,25 @@ class MSIClassLibrary:
                 'constants': {'k': float(item['unseen'])}}
 
     # -------------------------------------------------------------- members
+
+    def lookup_twist_energy(self, bond_class, crowding):
+        """
+        The starting guess of the twist energy of a rotor (module docstring).
+
+        :param bond_class:
+            The class key of the rotor's bond row.
+        :param crowding:
+            Its crowding (imtwistenergy.rotor_records).
+
+        :return:
+            {'support', 'terms': {'<k>': {...}}}, or None if the library does
+            not hold it.
+        """
+
+        block = self.data.get('twist_energy')
+        if block is None:
+            return None
+        return block['contexts'].get(twist_context(bond_class, crowding))
 
     def recognise_member(self, assignment):
         """
@@ -1361,6 +1526,14 @@ class MSIClassLibrary:
         carries its feature x in 'features' (the row's own value,
         'features_source' 'row': Assignment.shift_row_features, as the
         study's junction entries carry class_features(...)['hd_lo_b']).
+
+        rotation_shift (after rotor_shift): the entries of
+        Assignment.rotation_entries, each with its row feature side in
+        'features' ('features_source' 'row').
+
+        methyl_shift (after rotation_shift): the entries of
+        Assignment.methyl_entries. If the library lacks one context of a CH3
+        group, all entries of the group are 'unseen' (constants 0).
         """
 
         from .imlibrarycouplings import entry_label
@@ -1376,6 +1549,14 @@ class MSIClassLibrary:
             shift = kinds['rotor_shift']
             entries += [dict(e, window=float(shift['window'])) for e in
                         assignment.shift_entries(shift['harmonic'])]
+        if 'rotation_shift' in kinds and assignment.rotors:
+            entries += assignment.rotation_entries()
+        incomplete = set()
+        if 'methyl_shift' in kinds and assignment.rotors:
+            methyl = assignment.methyl_entries()
+            incomplete = {e['carbon'] for e in methyl if self.lookup_coupling(
+                'methyl_shift', e['context'])['source'] == 'unseen'}
+            entries += methyl
         relations = tuple(r for r in RELATIONS if f'pair:{r}' in kinds)
         if relations:
             entries += assignment.pair_entries(relations)
@@ -1386,6 +1567,10 @@ class MSIClassLibrary:
                     else entry['kind'])
             item = {**entry, 'library_kind': kind,
                     **self.lookup_coupling(kind, entry['context'])}
+            if kind == 'methyl_shift' and entry['carbon'] in incomplete:
+                item.update(source='unseen', served_by=None,
+                            constants={k: 0.0 for k in item['constants']})
+                item.pop('support', None)
             if item['source'] in ('specific', 'merged', 'law'):
                 item['key'] = item['served_by']
             else:
@@ -1398,6 +1583,14 @@ class MSIClassLibrary:
                     item['features'] = {n: float(entry['row_features'][n])
                                         for n in names}
                     item['features_source'] = {n: 'row' for n in names}
+            elif kind == 'rotation_shift':
+                item['features'] = {
+                    'side': float(entry['row_features']['side'])}
+                item['features_source'] = {'side': 'row'}
+            elif kind == 'methyl_shift':
+                item['features'] = {k: float(v) for k, v in
+                                    entry['row_features'].items()}
+                item['features_source'] = {k: 'row' for k in item['features']}
             elif item['source'] == 'law' and item['entry_features']:
                 item['features'], item['features_source'] = (
                     self._law_features(kind, entry['context'],
@@ -1405,6 +1598,56 @@ class MSIClassLibrary:
                                        own))
             out.append(item)
         return out
+
+    def methyl_report(self, assignment, couplings):
+        """
+        ([one dict per CH3 group], warnings) of the kind methyl_shift; ([],
+        []) for a library without it. Each dict: 'carbon', 'neighbour',
+        'types' (the angle classes C-X-Y), 'missing' (those the library lacks),
+        'problem' (Assignment.methyl_groups, or None), 'applied' and
+        'crowded_by'. Atoms are 0-based here, 1-based in the warnings.
+
+        :param assignment:
+            The Assignment.
+        :param couplings:
+            Its coupling entries (coupling_entries with 'applied').
+        """
+
+        if 'methyl_shift' not in self.data['couplings']['kinds']:
+            return [], []
+        acts, missing = set(), {}
+        for c in couplings:
+            if c['library_kind'] != 'methyl_shift':
+                continue
+            if c['source'] != 'unseen' and c['applied']:
+                acts.add(c['carbon'])
+            elif self.lookup_coupling('methyl_shift', c['context'])[
+                    'source'] == 'unseen':
+                missing.setdefault(c['carbon'], set()).add(
+                    c['context'].split(':', 2)[2])
+        groups, warnings = [], []
+        for g in assignment.methyl_groups():
+            item = {'carbon': g['carbon'], 'neighbour': g['neighbour'],
+                    'types': g['types'],
+                    'missing': sorted(missing.get(g['carbon'], ())),
+                    'problem': g['problem'], 'applied': g['carbon'] in acts,
+                    'crowded_by': g['crowded_by']}
+            groups.append(item)
+            name = f"methyl_shift: the CH3 group at atom {g['carbon'] + 1}"
+            if g['problem']:
+                warnings.append(f"{name} gets no shift: {g['problem']}")
+            elif item['missing']:
+                warnings.append(
+                    f'{name} gets no shift: the library holds no numbers for '
+                    + ', '.join(k.partition(':')[2] for k in item['missing']))
+            elif item['applied'] and g['crowded_by']:
+                warnings.append(
+                    f'{name} is crowded by the atoms '
+                    f"{[a + 1 for a in g['crowded_by']]}: its shift depends on "
+                    'more than the torsions of its own bond (in the scans of '
+                    'cis-2-butene and o-xylene three quarters of the change '
+                    'of the angles were left)')
+        return groups, warnings
 
     def _class_feature(self, class_key, name, assignment, own):
         """
@@ -1470,7 +1713,7 @@ class MSIClassLibrary:
         return off
 
     def resolve(self, assignment, g7='scale', couplings=True,
-                couplings_off=None):
+                couplings_off=None, contact_energy=False):
         """
         Everything the library gives a molecule: per row the chain's entry or
         R's, the member status and rotor entries, the coupling entries with
@@ -1495,6 +1738,9 @@ class MSIClassLibrary:
             Every entry is still listed, with 'applied' False for these
             (LibraryRowDescription leaves them out);
             report['couplings_applied'] counts what is applied.
+        :param contact_energy:
+            True: the rotors as a description with the contact energy uses
+            them (the library must hold it), and report['contact_energy'].
 
         :return:
             A dict (see describe).
@@ -1547,6 +1793,12 @@ class MSIClassLibrary:
         for entry in couplings:
             entry['applied'] = bool(couplings_on and
                                     entry['library_kind'] not in off)
+        # after G7, whose limits are those of the fitted periodicity
+        contact = {}
+        if contact_energy:
+            pairs = ContactEnergy(self, assignment)
+            rotors = pairs.rotors(rotors)
+            contact['contact_energy'] = pairs.report()
         kinds_order = list(self.data['couplings']['order'])
         couplings_applied = {
             'couplings': bool(couplings_on), 'couplings_off': off or None,
@@ -1609,7 +1861,12 @@ class MSIClassLibrary:
                 f'{len(low)} classes are held by fewer than '
                 f'{self.trusted_min} fit molecules (little support): '
                 + ', '.join(low))
-        unseen = [c for c in couplings if c['source'] == 'unseen']
+        # the CH3 groups have their own report and warnings
+        methyl_groups, methyl_warnings = self.methyl_report(assignment,
+                                                            couplings)
+        warnings.extend(methyl_warnings)
+        unseen = [c for c in couplings if c['source'] == 'unseen' and
+                  c['library_kind'] != 'methyl_shift']
         if unseen:
             warnings.append(
                 f'{len(unseen)} coupling entries have a context the library '
@@ -1633,6 +1890,24 @@ class MSIClassLibrary:
                     f"rotor_shift: the rotors {skipped} have a periodicity m "
                     f"that does not divide the harmonic {shift['harmonic']}: "
                     'no rotor_shift entry at them')
+        if 'rotation_shift' in self.data['couplings']['kinds']:
+            methyl_bonds = {tuple(sorted((g['carbon'], g['neighbour'])))
+                            for g in methyl_groups if g['applied']}
+            skipped = [b for b in assignment.rotation_skipped()
+                       if tuple(b) not in methyl_bonds]
+            if skipped:
+                warnings.append(
+                    f'rotation_shift: the rotors {skipped} have an end with '
+                    'more than two substituents or a periodicity other than '
+                    '1 and 2: no rotation_shift entry at them')
+            both = [c['library_kind'] for c in couplings if c['applied'] and
+                    c['library_kind'] in ROTATION_REPLACES]
+            if both and any(c['applied'] and c['source'] != 'unseen'
+                            and c['library_kind'] == 'rotation_shift'
+                            for c in couplings):
+                warnings.append(
+                    f'rotation_shift acts together with {sorted(set(both))}: '
+                    'the shift of a row may be counted twice')
         for item in angle_guard:
             kind, _, body = item['class_key'].partition(':')
             warnings.append(
@@ -1674,6 +1949,7 @@ class MSIClassLibrary:
                 r['source'] for r in rows).items())),
             'member': member_info,
             'rotors': rotors,
+            **contact,
             'couplings': couplings,
             'couplings_by_source': {
                 kind: dict(sorted(collections.Counter(
@@ -1694,6 +1970,8 @@ class MSIClassLibrary:
                     'MM force field rule (MMForceFieldGenerator)'),
                 'are_mm': bool(assignment.settings.get(
                     'rotatable_bonds_are_mm', True))},
+            **({'methyl_groups': methyl_groups} if 'methyl_shift' in
+               self.data['couplings']['kinds'] else {}),
             'r_angle_guard_rows': angle_guard,
             'r_angle_floor_rows': angle_floor,
             'coverage': coverage,
@@ -1706,7 +1984,7 @@ class MSIClassLibrary:
                  drop_improper_h_dihedrals=False, print_report=True,
                  rotatable_bonds=None, g7='scale', rotatable_bonds_source=None,
                  fallback_chain=None, couplings=True, couplings_off=None,
-                 typing_xyz=None):
+                 typing_xyz=None, contact_energy=True):
         """
         Describes what the library gives a molecule, before any QM: one line
         per internal row (kind, atoms, class key, source, family, weight), the
@@ -1757,6 +2035,9 @@ class MSIClassLibrary:
             is typed, as the option typing_xyz of use_msi_library (GAFF types
             and the member identity depend on the geometry); default: the
             molecule's own. Not with an Assignment (it was typed already).
+        :param contact_energy:
+            True (default) or False, as the option of use_msi_library: with
+            the contact energy, if the library holds one.
 
         :return:
             The report dict; report['text'] holds the printed lines;
@@ -1778,7 +2059,7 @@ class MSIClassLibrary:
                     rotatable_bonds=rotatable_bonds, g7=g7,
                     rotatable_bonds_source=rotatable_bonds_source,
                     couplings=couplings, couplings_off=couplings_off,
-                    typing_xyz=typing_xyz)
+                    typing_xyz=typing_xyz, contact_energy=contact_energy)
 
         if isinstance(molecule, Assignment):
             given = [name for name, unused in (
@@ -1802,7 +2083,9 @@ class MSIClassLibrary:
                                      drop_improper_h_dihedrals,
                                      rotatable_bonds)
         report = self.resolve(assignment, g7=g7, couplings=couplings,
-                              couplings_off=couplings_off)
+                              couplings_off=couplings_off,
+                              contact_energy=(contact_energy and
+                                              CONTACT_BLOCK in self.data))
         report['typing_geometry'] = ('the Assignment' if isinstance(
             molecule, Assignment) else 'typing_xyz' if typing_xyz is not None
             else 'the molecule')
@@ -1830,8 +2113,12 @@ class MSIClassLibrary:
             rotatable_bonds (0-based pairs; not for a generator),
             rotor_overrides ([[i, j, m], ...]), override (a database of
             another library), typing_xyz (bohr, (N, 3)), fallback_chain (a
-            chain within the library's own) and couplings_off (coupling kinds
-            not applied).
+            chain within the library's own), couplings_off (coupling kinds
+            not applied), twist_energy (True or False: the twist-energy
+            correction, imtwistenergy), methyl_law (True or False: the
+            shift and the symmetric copies of CH3 groups) and contact_energy
+            (True or False: the contact energy of a library that holds it,
+            imcontactenergy).
 
         :return:
             The target.
@@ -1955,6 +2242,9 @@ class MSIClassLibrary:
             lines.append(f"  bond {bond}: m = {r['m']} ({how}{ends}), "
                          f"{len(r['rows'])} rows, {r['family']}, log-weight "
                          f"{r['log_weight']:.4g} ({r['source']})")
+        if report.get('contact_energy') is not None:
+            lines.extend(report_text(report['contact_energy'],
+                                     report['rotors']))
         # S5e (M-d2): the kinds that are not applied are marked
         applied = report.get('couplings_applied')
         off = [] if applied is None else (applied['couplings_off'] or [])
@@ -1975,6 +2265,12 @@ class MSIClassLibrary:
                 elif kind in off:
                     note = ' -- not applied (couplings_off)'
             lines.append(f'  {kind}: {counts or "no entries"}{note}')
+        for g in report.get('methyl_groups', ()):
+            lines.append(
+                f"  CH3 group at atom {g['carbon'] + 1}: "
+                + ', '.join(k.partition(':')[2] for k in g['types'])
+                + (', shift applied' if g['applied'] else ', no shift')
+                + (', crowded' if g['crowded_by'] else ''))
         kind_of_key = {c.get('key'): c.get('library_kind')
                        for c in report['couplings']}
         g7 = report.get('g7')

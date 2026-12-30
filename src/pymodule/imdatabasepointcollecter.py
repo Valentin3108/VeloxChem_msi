@@ -2667,6 +2667,11 @@ class IMDatabasePointCollecter:
             energy_difference_per_atom=energy_difference_per_atom,
             rmsd_gradient=rmsd_gradient,
         )
+        # >>> msi-library (2026-12-29, the user's request): the errors with and without the twist-energy
+        # correction; does nothing unless description_twist_energy is on, and never changes the decision below
+        from .imlibraryworkflow import twist_energy_check
+        twist_energy_check(self.impes_drivers[root], molecule, qm_energy[0], grad, root)
+        # <<< msi-library
 
         state_specific_energies[root] = [qm_energy[0], impes_coordinate.energy]
         current_state_difference[root][0] = energy_difference_per_atom

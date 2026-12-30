@@ -1232,6 +1232,11 @@ def _ensure_sum_keys(generator):
     molecule = generator.molecule
     labels, coordinates, bonds = _reference(generator, molecule)
     rotatable = [tuple(int(a) for a in b) for b in (generator.all_rotatable_bonds or [])]
+    # >>> msi-library (2026-12-30): the copies of a library with the methyl
+    # shift give way to G
+    from .imlibraryworkflow import yield_methyl_copies
+    yield_methyl_copies(generator)
+    # <<< msi-library
     perm_sym = str(target.get('permutation_symmetry', 'none')).lower()
     assert_msg_critical(perm_sym == 'none',
                         f"use_symmetric_seed: relabel='sum' and permutation_symmetry "
@@ -1451,6 +1456,12 @@ def _start_seed_stage(generator, molecule):
     if settings['unique_range'] and not (images or summed):
         _warn(generator, state, 'unique_range needs images: the unique range '
                                 '(part 2) is off because images=False')
+    if summed:
+        # >>> msi-library (2026-12-30): the copies of a library with the
+        # methyl shift give way to G
+        from .imlibraryworkflow import yield_methyl_copies
+        yield_methyl_copies(generator)
+        # <<< msi-library
     perm_sym = str(generator.states_interpolation_settings[root].get(
         'permutation_symmetry', 'none')).lower()
     if summed:
@@ -2584,6 +2595,11 @@ def _check_s12_options(generator, images, relabel, mirror, dynamics,
             'images of relabel=\'images\' are not made for the mirror or the '
             'dynamics stage)')
     if relabel == 'sum':
+        # >>> msi-library (2026-12-30): the copies of a library with the
+        # methyl shift give way to G
+        from .imlibraryworkflow import yield_methyl_copies
+        yield_methyl_copies(generator)
+        # <<< msi-library
         perm_sym = str(getattr(generator, 'permutation_symmetry', 'none')).lower()
         for settings in (getattr(generator, 'states_interpolation_settings', None)
                          or {}).values():
